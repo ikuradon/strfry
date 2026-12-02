@@ -10,8 +10,12 @@
 
 struct ReadRestrictor {
 private:
-    inline static uint64_t configVer = 0;
-    inline static flat_hash_set<uint64_t> restrictedKinds_;
+    // Per-thread cache: restrictedKinds() is called concurrently from every
+    // ingester / reqWorker / reqMonitor thread, and the lazy (re)initialisation
+    // below mutates the set. A shared static set is a data race (heap
+    // corruption) on the first REQs after startup and after every config reload.
+    inline static thread_local uint64_t configVer = 0;
+    inline static thread_local flat_hash_set<uint64_t> restrictedKinds_;
 
 public:
     static void init(){
