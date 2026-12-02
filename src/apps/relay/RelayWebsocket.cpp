@@ -39,6 +39,9 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
             // send). Useful for diagnosing slow or stalled clients.
             uint64_t pendingOutbound = 0;
         } stats;
+        // Set when the slow-client cap has scheduled this connection for
+        // termination (see deferredTerminate below). No more sends are queued.
+        bool terminating = false;
 
         Connection(uWS::WebSocket<uWS::SERVER> *p, uint64_t connId_)
             : websocket(p), connId(connId_), connectedTimestamp(hoytech::curr_time_us()) { }
@@ -51,6 +54,20 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
     flat_hash_map<uint64_t, Connection*> connIdToConnection;
     uint64_t nextConnectionId = 1;
     bool gracefulShutdown = false;
+
+    // Connections that exceeded relay.maxPendingOutboundBytes. They are not
+    // terminated from inside the uS::Async callback: terminate() runs the whole
+    // teardown (onEnd -> onDisconnection -> closeSocket) immediately, but the
+    // socket may still have an event later in the same epoll_wait() batch, and
+    // uWS would dispatch it to the closed socket and run the teardown a second
+    // time (onDisconnection on a deleted Connection, double removeWebSocket,
+    // double delete of the WebSocket). uWS runs timers after it has dispatched
+    // the whole batch, so we terminate from a zero-delay timer instead, the same
+    // way uWS's own auto-ping timeout terminates sockets.
+    std::vector<uint64_t> pendingTerminations;
+    bool terminateTimerArmed = false;
+    uS::Timer *terminateTimer = nullptr;
+    std::function<void()> terminateCb;
     uint64_t serverStart = ::time(nullptr);
 
     std::string tempBuf;
@@ -290,6 +307,7 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
 
     hubGroup->onDisconnection([&](uWS::WebSocket<uWS::SERVER> *ws, int code, char *message, size_t length) {
         auto *c = (Connection*)ws->getUserData();
+        if (!c) return; // already torn down (defensive: never run the teardown twice)
         uint64_t connId = c->connId;
 
         auto upComp = renderPercent(1.0 - (double)c->stats.bytesUpCompressed / c->stats.bytesUp);
@@ -305,6 +323,7 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
         tpIngester.dispatch(connId, MsgIngester{MsgIngester::CloseConn{connId}});
 
         connIdToConnection.erase(connId);
+        ws->setUserData(nullptr); // uWS may still hold ws (close handshake): never leave a dangling Connection*
         delete c;
 
         PrometheusMetrics::getInstance().activeConnections.dec();
@@ -335,6 +354,7 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
             auto it = connIdToConnection.find(connId);
             if (it == connIdToConnection.end()) return;
             auto &c = *it->second;
+            if (c.terminating) return;
 
             // Track bytes still inside uWS's outbound path (either queued or
             // partially sent). Increment before send(), decrement in the
@@ -355,7 +375,17 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
                 // The teardown path runs after our onDisconnection handler has
                 // already logged and deleted the Connection, so we must not
                 // dereference anything via ws in that case. Gate on ws.
+                //
+                // ws is also non-null after a close handshake: WebSocket::close()
+                // (client sent CLOSE) calls onDisconnection, which deletes the
+                // Connection, and then keeps draining the queued sends, calling
+                // us with a live ws. At that point the user data is no longer a
+                // Connection: close() -> startTimeout() overwrites it with a
+                // uS::Timer*. Once onDisconnection has run, the socket is either
+                // closed (callbacks get ws == nullptr) or shutting down, so
+                // gating on both means we only touch live Connections.
                 if (!ws) return;
+                if (ws->isShuttingDown()) return;
                 auto *conn = static_cast<Connection*>(ws->getUserData());
                 if (!conn) return;
                 conn->stats.pendingOutbound -= reinterpret_cast<uintptr_t>(data);
@@ -368,10 +398,9 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
 
             // Back-pressure: if a client is too slow to read and the outbound
             // backlog inside uWS exceeds the configured cap, drop the connection
-            // to bound memory. terminate() synchronously invokes our
-            // onDisconnection (which logs and deletes the Connection) and then
-            // drains the queued sends with cancellation callbacks, so no queue
-            // entries leak. c is dangling after terminate(), so we must return.
+            // to bound memory. The terminate() itself is deferred to a timer
+            // (see pendingTerminations above); until then nothing more is
+            // queued for this connection.
             const uint64_t maxPending = cfg().relay__maxPendingOutboundBytes;
             if (maxPending > 0 && c.stats.pendingOutbound > maxPending) {
                 LW << "[" << c.connId << "] Slow client: pendingOutbound "
@@ -379,7 +408,14 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
                    << " exceeds relay.maxPendingOutboundBytes "
                    << renderSize(maxPending) << ", terminating";
                 PrometheusMetrics::getInstance().slowClientTerminations.inc();
-                c.websocket->terminate();
+                c.terminating = true;
+                pendingTerminations.push_back(c.connId);
+                if (!terminateTimerArmed) {
+                    terminateTimerArmed = true;
+                    terminateTimer->start([](uS::Timer *t){
+                        (*static_cast<std::function<void()> *>(t->getData()))();
+                    }, 0, 0);
+                }
                 return;
             }
         };
@@ -411,6 +447,23 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
             }
         }
     };
+
+    terminateCb = [&]{
+        terminateTimerArmed = false;
+        auto connIds = std::move(pendingTerminations);
+        pendingTerminations.clear();
+
+        for (auto connId : connIds) {
+            auto it = connIdToConnection.find(connId);
+            if (it == connIdToConnection.end()) continue; // already disconnected meanwhile
+            // terminate() invokes onDisconnection (which deletes the Connection)
+            // and then drains the queued sends with ws == nullptr callbacks.
+            it->second->websocket->terminate();
+        }
+    };
+
+    terminateTimer = new uS::Timer(hub.getLoop());
+    terminateTimer->setData(&terminateCb);
 
     hubTrigger = new uS::Async(hub.getLoop());
     hubTrigger->setData(&asyncCb);
