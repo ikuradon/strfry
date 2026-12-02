@@ -18,14 +18,14 @@ private:
     inline static thread_local flat_hash_set<uint64_t> restrictedKinds_;
 
 public:
-    static void init(){
-        parseCommaSeparatedKinds(cfg().relay__auth__restrictedReadKinds, restrictedKinds_);
-    }
-
     static flat_hash_set<uint64_t>& restrictedKinds() {
-        if (configVer != cfg().version()) {
-            init();
-            configVer = cfg().version();
+        // Take the string and the version from the same ConfigValues snapshot
+        // (old snapshots are never freed), so a reload landing between parsing
+        // and recording the version can't tag the old set with the new version.
+        const auto &c = cfg();
+        if (configVer != c.version()) {
+            parseCommaSeparatedKinds(c.relay__auth__restrictedReadKinds, restrictedKinds_);
+            configVer = c.version();
         }
         return restrictedKinds_;
     }
