@@ -55,19 +55,33 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
     uint64_t nextConnectionId = 1;
     bool gracefulShutdown = false;
 
-    // Connections that exceeded relay.maxPendingOutboundBytes. They are not
-    // terminated from inside the uS::Async callback: terminate() runs the whole
-    // teardown (onEnd -> onDisconnection -> closeSocket) immediately, but the
-    // socket may still have an event later in the same epoll_wait() batch, and
-    // uWS would dispatch it to the closed socket and run the teardown a second
-    // time (onDisconnection on a deleted Connection, double removeWebSocket,
-    // double delete of the WebSocket). uWS runs timers after it has dispatched
-    // the whole batch, so we terminate from a zero-delay timer instead, the same
-    // way uWS's own auto-ping timeout terminates sockets.
-    std::vector<uint64_t> pendingTerminations;
-    bool terminateTimerArmed = false;
-    uS::Timer *terminateTimer = nullptr;
-    std::function<void()> terminateCb;
+    // Work that closes a poll (a client socket or the listen socket) must not
+    // run inside the uS::Async callback. Closing runs the teardown at once and
+    // defers only the delete, but the closed poll may still have an event later
+    // in the same epoll_wait() batch, and uWS dispatches it anyway:
+    //   - a terminated websocket runs onEnd a second time (onDisconnection on a
+    //     deleted Connection, double removeWebSocket, double delete);
+    //   - a closed listen socket gets accept(-1) -> EBADF, and uWS then arms a
+    //     retry timer holding the ListenSocket*, which is deleted next loop.
+    // uWS runs timers only after it has dispatched the whole batch, so this
+    // work is done from a zero-delay one-shot timer instead (the same context in
+    // which uWS's own auto-ping timeout terminates sockets).
+    std::vector<uint64_t> pendingTerminations; // slow clients over maxPendingOutboundBytes
+    bool pendingStopListening = false;         // graceful shutdown requested
+    bool deferredTimerArmed = false;
+    uS::Timer *deferredTimer = nullptr;
+    std::function<void()> deferredCb;
+    auto armDeferred = [&]{
+        if (deferredTimerArmed) return;
+        deferredTimerArmed = true;
+        deferredTimer->start([](uS::Timer *t){
+            // One-shot: stop() first so uWS drops this entry itself and
+            // recomputes loop->delay (otherwise it stays 0 and the idle loop
+            // spins with epoll_wait(..., 0) when no other timer exists).
+            t->stop();
+            (*static_cast<std::function<void()> *>(t->getData()))();
+        }, 0, 0);
+    };
     uint64_t serverStart = ::time(nullptr);
 
     std::string tempBuf;
@@ -410,12 +424,7 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
                 PrometheusMetrics::getInstance().slowClientTerminations.inc();
                 c.terminating = true;
                 pendingTerminations.push_back(c.connId);
-                if (!terminateTimerArmed) {
-                    terminateTimerArmed = true;
-                    terminateTimer->start([](uS::Timer *t){
-                        (*static_cast<std::function<void()> *>(t->getData()))();
-                    }, 0, 0);
-                }
+                armDeferred();
                 return;
             }
         };
@@ -441,15 +450,17 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
                     doSend(item.connId, std::string_view(p, 13 + subIdSv.size() + msg->evJson.size()), uWS::OpCode::TEXT);
                 }
             } else if (std::get_if<MsgWebsocket::GracefulShutdown>(&newMsg.msg)) {
+                if (gracefulShutdown) continue;
                 LW << "Initiating graceful shutdown: " << connIdToConnection.size() << " connections remaining";
                 gracefulShutdown = true;
-                hubGroup->stopListening();
+                pendingStopListening = true; // stopListening() closes the listen poll: defer it
+                armDeferred();
             }
         }
     };
 
-    terminateCb = [&]{
-        terminateTimerArmed = false;
+    deferredCb = [&]{
+        deferredTimerArmed = false;
         auto connIds = std::move(pendingTerminations);
         pendingTerminations.clear();
 
@@ -460,10 +471,22 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
             // and then drains the queued sends with ws == nullptr callbacks.
             it->second->websocket->terminate();
         }
+
+        if (pendingStopListening) {
+            pendingStopListening = false;
+            hubGroup->stopListening();
+            // onDisconnection exits once the last connection is gone; if there
+            // are none left already, no onDisconnection will ever come.
+            LI << "Graceful shutdown in progress: " << connIdToConnection.size() << " connections remaining";
+            if (connIdToConnection.size() == 0) {
+                LW << "All connections closed, shutting down";
+                ::exit(0);
+            }
+        }
     };
 
-    terminateTimer = new uS::Timer(hub.getLoop());
-    terminateTimer->setData(&terminateCb);
+    deferredTimer = new uS::Timer(hub.getLoop());
+    deferredTimer->setData(&deferredCb);
 
     hubTrigger = new uS::Async(hub.getLoop());
     hubTrigger->setData(&asyncCb);
@@ -484,4 +507,7 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
     LI << "Started websocket server on " << bindHost << ":" << port;
 
     hub.run();
+
+    deferredTimer->stop();
+    deferredTimer->close();
 }
