@@ -59,6 +59,9 @@ The current suggested error reasons are
 * `closed`
   * Because the `NEG-OPEN` queries may be stateful, relays may choose to time-out inactive queries to recover memory resources
   * Example: `closed: you took too long to respond!`
+* `restricted`
+  * This fork: the filter can match a kind in `relay.auth.restrictedReadKinds` (it names one, or has no `kinds`, eg `{}`), which strfry won't reconcile for anyone. This is an intentional difference from upstream strfry; sync named kinds instead
+  * Example: `restricted: negentropy of restricted kinds is not supported`
 
 After a `NEG-ERR` is issued, the subscription is considered to be closed.
 

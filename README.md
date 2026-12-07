@@ -228,6 +228,8 @@ Here is how to perform a "full DB" set reconcilliation against a remote server:
 
     ./strfry sync wss://relay.example.com
 
+(A relay running this fork with `relay.auth.restrictedReadKinds` set, the default, rejects full-DB sync: see [Syncing](#syncing) below.)
+
 This will download all missing events from the remote relay and insert them into your DB. Similar to `stream`, you can also sync in the `up` or `both` directions:
 
     ./strfry sync wss://relay.example.com --dir both
@@ -384,7 +386,7 @@ Note that the tree starts empty. To populate it, use the `negentropy build` comm
 
 Now negentropy queries for kind 0 (optionally including `since`/`until`) can be performed efficiently and statelessly.
 
-A negentropy query (or a `COUNT`) whose filter can match any of `relay.auth.restrictedReadKinds` is rejected with a `restricted:` reason, for every client. With the default `restrictedReadKinds = "4, 1059"` this includes `{}` (full-database sync): sync named kinds instead, eg `{"kinds":[0]}`. `relay.auth.restrictedReadKinds` and `relay.auth.restrictReadToInvolvedPubkey` are read at startup only.
+**Intentional difference from upstream strfry:** a negentropy query (or a `COUNT`) whose filter can match any of `relay.auth.restrictedReadKinds` (it names one of them, or has no `kinds` at all) is rejected with a `restricted:` reason, for every client. A count or set reconciliation can't leave restricted events out without disclosing something about them. With the default `restrictedReadKinds = "4, 1059"` this includes `{}`, so full-database sync against this relay (`strfry sync wss://...` without `--filter`, or any other negentropy client syncing everything) fails with `NEG-ERR`: sync named kinds instead, eg `--filter '{"kinds":[0,1,3]}'`. Setting `restrictedReadKinds = ""` restores upstream behaviour (and makes those kinds readable by anyone). `relay.auth.restrictedReadKinds` and `relay.auth.restrictReadToInvolvedPubkey` are read at startup only.
 
 
 

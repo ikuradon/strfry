@@ -77,7 +77,9 @@ for other users, or no `authors`/`#p` at all). Everything else is unchanged:
   A count or a set reconciliation can't leave events out without disclosing
   something about them (limits, totals), so they are not offered. With the
   default `restrictedReadKinds` this includes full-database negentropy sync
-  (`{}`): sync named non-restricted kinds instead. Negentropy never sees
+  (`{}`): sync named non-restricted kinds instead. This is an intentional
+  difference from upstream strfry, which serves full-database sync (and
+  counts) regardless of `restrictedReadKinds`. Negentropy never sees
   `AUTH` either, so it could not serve restricted kinds to anybody.
 * Writes are not affected.
 
