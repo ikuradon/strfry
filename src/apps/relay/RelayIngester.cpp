@@ -42,7 +42,7 @@ void RelayServer::runIngester(ThreadPool<MsgIngester>::Thread &thr) {
                             if (cfg().relay__logging__dumpInAll) LI << "[" << msg->connId << "] dumpInAuth: " << msg->payload;
 
                             try {
-                                ingesterProcessAuth(rsctx, msg->connId, msg->peerAddr.size() ? msg->peerAddr : msg->ipAddr, arr[1]);
+                                ingesterProcessAuth(rsctx, msg->connId, msg->peer, arr[1]);
                             } catch (std::exception &e) {
                                 PrometheusMetrics::getInstance().authFailureTotal.inc();
                                 sendOKResponse(msg->connId, arr[1].is_object() && arr[1].at("id").is_string() ? arr[1].at("id").get_string() : "?",
@@ -259,6 +259,10 @@ void RelayServer::ingesterProcessReq(lmdb::txn &txn, RelayServerCtx &rsctx, uint
     }
 
     Subscription sub(connId, outSubIdStr, std::move(filterGroup), countOnly);
+    sub.generation = rsctx.nextSubGeneration++;
+
+    // before any output of this generation can reach the websocket thread
+    tpWebsocket.dispatch(0, MsgWebsocket{MsgWebsocket::SubOpen{connId, sub.subId, sub.generation}});
 
     tpReqWorker.dispatch(connId, MsgReqWorker{MsgReqWorker::NewSub{std::move(sub)}});
 }
@@ -266,7 +270,9 @@ void RelayServer::ingesterProcessReq(lmdb::txn &txn, RelayServerCtx &rsctx, uint
 void RelayServer::ingesterProcessClose(lmdb::txn &txn, uint64_t connId, const tao::json::value &arr) {
     if (arr.get_array().size() != 2) throw herr("arr too small/big");
 
-    tpReqWorker.dispatch(connId, MsgReqWorker{MsgReqWorker::RemoveSub{connId, SubId(jsonGetString(arr[1], "CLOSE subscription id was not a string"))}});
+    SubId subId(jsonGetString(arr[1], "CLOSE subscription id was not a string"));
+    tpWebsocket.dispatch(0, MsgWebsocket{MsgWebsocket::SubClose{connId, subId}}); // drops its queued output
+    tpReqWorker.dispatch(connId, MsgReqWorker{MsgReqWorker::RemoveSub{connId, subId}});
 }
 
 static std::string normalizeRelayUrl(std::string_view url) {
@@ -279,7 +285,7 @@ static std::string normalizeRelayUrl(std::string_view url) {
     return result;
 }
 
-void RelayServer::ingesterProcessAuth(RelayServerCtx &rsctx, uint64_t connId, const std::string &peerAddr, const tao::json::value &eventJson) {
+void RelayServer::ingesterProcessAuth(RelayServerCtx &rsctx, uint64_t connId, const PeerAddr &peer, const tao::json::value &eventJson) {
     if (cfg().relay__auth__serviceUrl.empty()) throw herr("relay needs serviceUrl to be configured before AUTH can work");
 
     std::string packedStr, jsonStr;
@@ -320,8 +326,10 @@ void RelayServer::ingesterProcessAuth(RelayServerCtx &rsctx, uint64_t connId, co
 
     // set the connection as authenticated with this pubkey
     as.markAuthed(packed.pubkey());
-    tpReqWorker.dispatch(connId, MsgReqWorker{MsgReqWorker::SetAuth{connId, ReaderAuth{packed.pubkey(), peerAddr}}});
-    tpReqMonitor.dispatch(connId, MsgReqMonitor{MsgReqMonitor::SetAuth{connId, ReaderAuth{packed.pubkey(), peerAddr}}});
+    // the websocket thread first: it re-checks events against it at send time
+    tpWebsocket.dispatch(0, MsgWebsocket{MsgWebsocket::SetAuth{connId, packed.pubkey()}});
+    tpReqWorker.dispatch(connId, MsgReqWorker{MsgReqWorker::SetAuth{connId, ReaderAuth{packed.pubkey(), peer}}});
+    tpReqMonitor.dispatch(connId, MsgReqMonitor{MsgReqMonitor::SetAuth{connId, ReaderAuth{packed.pubkey(), peer}}});
     PrometheusMetrics::getInstance().authSuccessTotal.inc();
     PrometheusMetrics::getInstance().authenticatedConnections.inc();
 

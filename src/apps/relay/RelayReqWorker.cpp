@@ -13,21 +13,24 @@ void RelayServer::runReqWorker(ThreadPool<MsgReqWorker>::Thread &thr) {
     // while still in the initial scan: connId -> subId -> events sent only
     // because of the grant. Logged once, at EOSE or when the REQ ends before it.
     struct PrivilegedRead {
+        uint64_t generation;
         std::string filterShape;
         uint64_t results = 0;
     };
     flat_hash_map<uint64_t, flat_hash_map<SubId, PrivilegedRead>> privilegedReads;
+    ReadGrantTracker grants; // the same REQs, for revocation on reload
 
     auto getReader = [&](uint64_t connId) -> const ReaderAuth & {
         auto it = connIdToReader.find(connId);
         return it == connIdToReader.end() ? noReader : it->second;
     };
 
-    auto auditPrivilegedRead = [&](uint64_t connId, const SubId &subId, std::string_view end) {
+    // Logs and forgets the audit record of (connId, subId) if older than beforeGen
+    auto auditPrivilegedRead = [&](uint64_t connId, const SubId &subId, std::string_view end, uint64_t beforeGen = MAX_U64) {
         auto f1 = privilegedReads.find(connId);
         if (f1 == privilegedReads.end()) return;
         auto f2 = f1->second.find(subId);
-        if (f2 == f1->second.end()) return;
+        if (f2 == f1->second.end() || f2->second.generation >= beforeGen) return;
 
         // Fixed fields only: never content, tag values or recipient pubkeys.
         LI << "event=privileged_read conn=" << connId
@@ -40,32 +43,23 @@ void RelayServer::runReqWorker(ThreadPool<MsgReqWorker>::Thread &thr) {
         if (f1->second.empty()) privilegedReads.erase(f1);
     };
 
-    auto privilegedSubIds = [&](uint64_t connId) {
-        std::vector<SubId> subIds;
-        auto f1 = privilegedReads.find(connId);
-        if (f1 != privilegedReads.end()) {
-            for (auto &[subId, pr] : f1->second) subIds.push_back(subId);
-        }
-        return subIds;
-    };
-
     queries.onEvent = [&](lmdb::txn &txn, const auto &sub, uint64_t levId, std::string_view eventPayload){
         if (sub.countOnly) return;
+
         auto ev = lookupEventByLevId(txn, levId);
         PackedEventView packed(ev.buf);
-        auto &reader = getReader(sub.connId);
-        bool privileged = sub.usesReadGrant && ReadRestrictor::isPrivilegedReader(reader);
-        bool viaGrant = false;
-        if (!ReadRestrictor::shouldSendToSubscriber(packed, reader.pubkey, privileged, &viaGrant)) {
-            return; 
-        }
+        auto pol = ReadRestrictor::policy(); // one snapshot for the whole decision
+        auto d = pol->decide(packed, getReader(sub.connId), sub.usesReadGrant);
+        if (!d.allowed) return;
 
-        if (viaGrant) {
-            privilegedReads[sub.connId][sub.subId].results++;
+        if (d.viaGrant) {
+            if (auto f1 = privilegedReads.find(sub.connId); f1 != privilegedReads.end()) {
+                if (auto f2 = f1->second.find(sub.subId); f2 != f1->second.end()) f2->second.results++;
+            }
             PrometheusMetrics::getInstance().privilegedReadEventsTotal.inc();
         }
-        
-        sendEvent(sub.connId, sub.subId, decodeEventPayload(txn, decomp, eventPayload, nullptr, nullptr));
+
+        sendEvent(sub, decodeEventPayload(txn, decomp, eventPayload, nullptr, nullptr), pol->version, packed.kind(), d.involved);
     };
 
     queries.onComplete = [&](lmdb::txn &, Subscription &sub, uint64_t total){
@@ -83,11 +77,11 @@ void RelayServer::runReqWorker(ThreadPool<MsgReqWorker>::Thread &thr) {
 
             if (limited) countBody["limited"] = true;
 
-            sendToConn(sub.connId, tao::json::to_string(tao::json::value::array({ "COUNT", sub.subId.str(), countBody })));
+            sendToSub(sub.connId, SubOutput{ sub.subId, sub.generation, true }, tao::json::to_string(tao::json::value::array({ "COUNT", sub.subId.str(), countBody })));
         } else {
             auditPrivilegedRead(sub.connId, sub.subId, "eose");
-            PROM_INC_RELAY_MSG("EOSE");
-            sendToConn(sub.connId, tao::json::to_string(tao::json::value::array({ "EOSE", sub.subId.str() })));
+            grants.remove(sub.connId, sub.subId); // the ReqMonitor takes over
+            sendEose(sub);
             tpReqMonitor.dispatch(sub.connId, MsgReqMonitor{MsgReqMonitor::NewSub{std::move(sub)}});
         }
     };
@@ -99,20 +93,32 @@ void RelayServer::runReqWorker(ThreadPool<MsgReqWorker>::Thread &thr) {
 
         for (auto &newMsg : newMsgs) {
             if (auto msg = std::get_if<MsgReqWorker::NewSub>(&newMsg.msg)) {
-                auto connId = msg->sub.connId;
+                auto &sub = msg->sub;
+                auto connId = sub.connId;
+                auto subId = sub.subId;
+                auto generation = sub.generation;
 
-                auditPrivilegedRead(connId, msg->sub.subId, "replaced"); // REQ re-using a subId replaces it
+                // A REQ re-using a subId replaces it: retire the older generation
+                // everywhere now, not when this one reaches EOSE
+                auditPrivilegedRead(connId, subId, "replaced", generation);
+                grants.remove(connId, subId, generation);
+                tpReqMonitor.dispatch(connId, MsgReqMonitor{MsgReqMonitor::RemoveSub{connId, subId, generation}});
+
+                auto pol = ReadRestrictor::policy();
                 auto &reader = getReader(connId);
-                if (!msg->sub.countOnly && ReadRestrictor::isPrivilegedReader(reader) && ReadRestrictor::filterGroupNeedsGrant(msg->sub.filterGroup, reader.pubkey)) {
-                    msg->sub.usesReadGrant = true;
-                    privilegedReads[connId][msg->sub.subId].filterShape = ReadRestrictor::describeFilterShape(msg->sub.filterGroup);
+
+                if (!sub.countOnly && pol->isPrivilegedReader(reader) && pol->filterGroupNeedsGrant(sub.filterGroup, reader.pubkey)) {
+                    sub.usesReadGrant = true;
+                    sub.grantPolicyVer = pol->version;
+                    grants.add(connId, subId, generation, pol->version);
+                    privilegedReads[connId].insert_or_assign(subId, PrivilegedRead{ generation, ReadPolicy::describeFilterShape(sub.filterGroup) });
                     PrometheusMetrics::getInstance().privilegedReadReqsTotal.inc();
                 }
 
-                auto subId = msg->sub.subId;
-                if (!queries.addSub(txn, std::move(msg->sub))) {
+                if (!queries.addSub(txn, std::move(sub))) {
                     auditPrivilegedRead(connId, subId, "rejected");
-                    sendNoticeError(connId, std::string("too many concurrent REQs"));
+                    grants.remove(connId, subId);
+                    sendSubNoticeError(connId, subId, generation, std::string("too many concurrent REQs"));
                 }
 
                 queries.process(txn);
@@ -120,26 +126,27 @@ void RelayServer::runReqWorker(ThreadPool<MsgReqWorker>::Thread &thr) {
                 connIdToReader[msg->connId] = std::move(msg->reader);
             } else if (auto msg = std::get_if<MsgReqWorker::RemoveSub>(&newMsg.msg)) {
                 auditPrivilegedRead(msg->connId, msg->subId, "close");
+                grants.remove(msg->connId, msg->subId);
                 queries.removeSub(msg->connId, msg->subId);
                 tpReqMonitor.dispatch(msg->connId, MsgReqMonitor{MsgReqMonitor::RemoveSub{msg->connId, msg->subId}});
             } else if (auto msg = std::get_if<MsgReqWorker::CloseConn>(&newMsg.msg)) {
-                for (auto &subId : privilegedSubIds(msg->connId)) auditPrivilegedRead(msg->connId, subId, "disconnect");
+                std::vector<SubId> subIds;
+                if (auto f1 = privilegedReads.find(msg->connId); f1 != privilegedReads.end()) {
+                    for (auto &[subId, pr] : f1->second) subIds.push_back(subId);
+                }
+                for (auto &subId : subIds) auditPrivilegedRead(msg->connId, subId, "disconnect");
+                grants.closeConn(msg->connId);
                 connIdToReader.erase(msg->connId);
                 queries.closeConn(msg->connId);
                 tpReqMonitor.dispatch(msg->connId, MsgReqMonitor{MsgReqMonitor::CloseConn{msg->connId}});
-            } else if (std::get_if<MsgReqWorker::ReadGrantCheck>(&newMsg.msg)) {
-                // Config reloaded: close REQs whose grant was revoked. Those
-                // that already reached EOSE are handled by the ReqMonitor.
-                std::vector<uint64_t> connIds;
-                for (auto &[connId, subs] : privilegedReads) {
-                    if (!ReadRestrictor::isPrivilegedReader(getReader(connId))) connIds.push_back(connId);
-                }
-                for (auto connId : connIds) {
-                    for (auto &subId : privilegedSubIds(connId)) {
-                        queries.removeSub(connId, subId);
-                        auditPrivilegedRead(connId, subId, "revoked");
-                        sendClosed(connId, subId, "restricted: read grant revoked");
-                    }
+            } else if (auto msg = std::get_if<MsgReqWorker::ReadGrantCheck>(&newMsg.msg)) {
+                // Config reloaded: close REQs whose grant this config revoked,
+                // judged by the snapshot of that reload. Those that already
+                // reached EOSE are handled by the ReqMonitor.
+                for (auto &[connId, subId, generation] : grants.onReload(msg->policy, getReader)) {
+                    queries.removeSub(connId, subId);
+                    auditPrivilegedRead(connId, subId, "revoked");
+                    sendSubClosed(connId, subId, generation, "restricted: read grant revoked");
                 }
             }
         }

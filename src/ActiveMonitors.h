@@ -76,6 +76,12 @@ struct ActiveMonitors : NonCopyable {
         if (conns[connId].empty()) conns.erase(connId);
     }
 
+    // Removes (connId, subId) if its generation is older than beforeGen
+    void removeSubBefore(uint64_t connId, const SubId &subId, uint64_t beforeGen) {
+        auto *monitor = findMonitor(connId, subId);
+        if (monitor && monitor->sub.generation < beforeGen) removeSub(connId, subId);
+    }
+
     void closeConn(uint64_t connId) {
         auto f1 = conns.find(connId);
         if (f1 == conns.end()) return;
@@ -94,7 +100,7 @@ struct ActiveMonitors : NonCopyable {
                 item.latestEventId = ev.primaryKeyId;
 
                 if (f->doesMatch(PackedEventView(ev.buf))) {
-                    recipients.emplace_back(item.mon->sub.connId, item.mon->sub.subId);
+                    recipients.emplace_back(item.mon->sub.connId, item.mon->sub.subId, item.mon->sub.generation);
                     item.mon->sub.latestEventId = ev.primaryKeyId;
                     continue;
                 }

@@ -33,8 +33,12 @@ Disclose it in the relay's terms and NIP-11 `description` before enabling it.
 * `privilegedReaders`: default `""` (feature off). Invalid entries are skipped
   with a warning in the log.
 * `privilegedReaderSources`: default `""` (never). Each entry is `addr/bits`
-  or a bare address (one host). IPv4-mapped IPv6 peers (`::ffff:192.0.2.10`)
-  match IPv4 entries. Invalid entries are skipped with a warning.
+  or a bare address (one host), validated in the address's own family
+  (`192.0.2.0/24`, `2001:db8::/48`). IPv4-mapped IPv6 peers
+  (`::ffff:192.0.2.10`) match IPv4 entries. An IPv4-mapped entry is accepted
+  only with a prefix of `/96` to `/128` and then means the IPv4 prefix `/0` to
+  `/32` (`::ffff:192.0.2.0/120` is `192.0.2.0/24`); a shorter one would mix
+  families and is rejected. Invalid entries are skipped with a warning.
 * `info.pushGateway`: default `""`. Adds a top-level `push_gateway` string to
   the NIP-11 document.
 
@@ -52,15 +56,17 @@ whether or not it is involved, for any filter (`{"kinds":[1059],"#p":[...]}`
 for other users, or no `authors`/`#p` at all). Everything else is unchanged:
 
 * Without AUTH, or from any other address, the key gets the ordinary behaviour.
-* `COUNT` and negentropy (`NEG-OPEN`) are not covered: they still require the
-  filter to be scoped to the authenticated pubkey.
+* `COUNT` and negentropy (`NEG-OPEN`) are not covered: they keep the
+  ordinary rules.
 * Writes are not affected.
 
 ### Source address
 
 Only the socket's TCP peer address is checked. `relay.realIpHeader`
 (`X-Real-IP`, `X-Forwarded-For`, ...) is never used for this check, even if
-configured: anything that can reach the listener can send that header.
+configured: anything that can reach the listener can send that header. If the
+peer address can't be determined (lookup failure, unsupported address family)
+the connection is never privileged.
 
 **Never configure a range that contains a reverse proxy's address** (for
 example the network a proxy shares with strfry). Every client the proxy
@@ -71,10 +77,14 @@ the gateway and strfry are attached to.
 
 ## Revocation
 
-The grant is checked against the current config:
+Whether a `REQ` relies on the grant is decided when it arrives. After that the
+grant is checked again, against one snapshot of the current config per
+decision:
 
-* when a `REQ` arrives (new subscriptions), and
-* for every restricted event sent to a subscription that uses the grant.
+* for every restricted event of such a subscription, when it is selected, and
+* again when it is handed to the socket library, if the config changed since
+  it was selected. Output handed to the socket library before the new config
+  was installed may still reach the client; nothing after.
 
 When a config reload removes the key, or narrows `privilegedReaderSources` so
 that the connection's address no longer qualifies, every open subscription of
@@ -82,9 +92,15 @@ that connection that relies on the grant is closed with
 
     ["CLOSED", "<subscription id>", "restricted: read grant revoked"]
 
+Each reload is judged by its own config, so a removal followed quickly by a
+restoration still closes the subscriptions opened before the removal.
 Subscriptions that do not rely on the grant (for example a filter scoped to the
 gateway's own pubkey, or one with no restricted kinds) stay open. The
 connection itself stays open; new `REQ`s get the ordinary behaviour.
+
+A `REQ` that re-uses a subscription id replaces the old subscription at once:
+nothing of the old one (events, `EOSE`, `CLOSED`) is sent after the new `REQ`
+was received, and a revocation of the old one never closes the new one.
 
 ## Audit and metrics
 
@@ -102,7 +118,10 @@ connection drops:
   `disconnect`.
 
 A revocation logs `event=privileged_read_revoked conn=... pubkey=...` per closed
-subscription. Event content, tag values and recipient pubkeys are never logged.
+subscription. These audit lines never contain event content, tag values or
+recipient pubkeys. This is not true of strfry's log as a whole: the opt-in
+`relay.logging.dumpIn*` options log whole messages, including filters and
+event payloads.
 
 Prometheus counters (`/metrics`):
 

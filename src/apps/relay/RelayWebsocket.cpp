@@ -29,7 +29,9 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
         uint64_t connId;
         uint64_t connectedTimestamp;
         std::string ipAddr;
-        std::string peerAddr; // TCP peer, only set when it differs from ipAddr (realIpHeader)
+        PeerAddr peer; // socket peer address (ipAddr may come from relay.realIpHeader)
+        Bytes32 authed; // NIP-42
+        flat_hash_map<SubId, uint64_t> subGenerations; // current generation of each open subscription
         struct Stats {
             uint64_t bytesUp = 0;
             uint64_t bytesUpCompressed = 0;
@@ -89,19 +91,19 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
     tempBuf.reserve(cfg().events__maxEventSize + MAX_SUBID_SIZE + 100);
 
 
-    auto supportedNips = []{
+    auto supportedNips = [](const ConfigValues &c){
         tao::json::value output = tao::json::value::array({ 1, 2, 4, 9, 11, 28, 40, 59, 70 });
 
-        if (cfg().relay__auth__enabled && cfg().relay__auth__serviceUrl.size() > 0) output.push_back(42);
-        if (cfg().relay__maxFilterLimitCount > 0) output.push_back(45);
-        if (cfg().relay__negentropy__enabled) output.push_back(77);
+        if (c.relay__auth__enabled && c.relay__auth__serviceUrl.size() > 0) output.push_back(42);
+        if (c.relay__maxFilterLimitCount > 0) output.push_back(45);
+        if (c.relay__negentropy__enabled) output.push_back(77);
 
         std::sort(output.get_array().begin(), output.get_array().end());
 
-        if (cfg().relay__info__nips.size() == 0) return output;
+        if (c.relay__info__nips.size() == 0) return output;
 
         try {
-            auto parsed = tao::json::from_string(cfg().relay__info__nips);
+            auto parsed = tao::json::from_string(c.relay__info__nips);
             if (!parsed.is_array()) throw herr("not an array");
             output = parsed;
         } catch (std::exception &e) {
@@ -112,7 +114,9 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
     };
 
     auto getServerInfoHttpResponse = [&supportedNips, ver = uint64_t(0), rendered = std::string("")]() mutable {
-        if (ver != cfg().version()) {
+        // render and stamp from one config snapshot (old ones are never freed)
+        const auto &c = cfg();
+        if (ver != c.version()) {
             auto maybeNpub = [](std::string_view sv){
                 if (sv.starts_with("npub1")) {
                     return to_hex(decodeBech32Simple(sv));
@@ -122,30 +126,30 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
             };
 
             tao::json::value nip11 = tao::json::value({
-                { "supported_nips", supportedNips() },
+                { "supported_nips", supportedNips(c) },
                 { "software", "git+https://github.com/hoytech/strfry.git" },
                 { "version", APP_GIT_VERSION },
                 { "negentropy", negentropy::PROTOCOL_VERSION - 0x60 },
                 { "limitation", tao::json::value({
-                    { "max_message_length", cfg().relay__maxWebsocketPayloadSize },
-                    { "max_subscriptions", cfg().relay__maxSubsPerConnection },
-                    { "max_limit", cfg().relay__maxFilterLimit },
+                    { "max_message_length", c.relay__maxWebsocketPayloadSize },
+                    { "max_subscriptions", c.relay__maxSubsPerConnection },
+                    { "max_limit", c.relay__maxFilterLimit },
                 }) },
             });
 
-            if (cfg().relay__info__name.size()) nip11["name"] = cfg().relay__info__name;
-            if (cfg().relay__info__description.size()) nip11["description"] = cfg().relay__info__description;
-            if (cfg().relay__info__contact.size()) nip11["contact"] = cfg().relay__info__contact;
-            if (cfg().relay__info__pubkey.size()) nip11["pubkey"] = maybeNpub(cfg().relay__info__pubkey);
-            if (cfg().relay__info__icon.size()) nip11["icon"] = cfg().relay__info__icon;
-            if (cfg().relay__info__banner.size()) nip11["banner"] = cfg().relay__info__banner;
-            if (cfg().relay__info__self.size()) nip11["self"] = maybeNpub(cfg().relay__info__self);
-            if (cfg().relay__info__privacy.size()) nip11["privacy_policy"] = cfg().relay__info__privacy;
-            if (cfg().relay__info__terms.size()) nip11["terms_of_service"] = cfg().relay__info__terms;
-            if (cfg().relay__info__pushGateway.size()) nip11["push_gateway"] = cfg().relay__info__pushGateway;
+            if (c.relay__info__name.size()) nip11["name"] = c.relay__info__name;
+            if (c.relay__info__description.size()) nip11["description"] = c.relay__info__description;
+            if (c.relay__info__contact.size()) nip11["contact"] = c.relay__info__contact;
+            if (c.relay__info__pubkey.size()) nip11["pubkey"] = maybeNpub(c.relay__info__pubkey);
+            if (c.relay__info__icon.size()) nip11["icon"] = c.relay__info__icon;
+            if (c.relay__info__banner.size()) nip11["banner"] = c.relay__info__banner;
+            if (c.relay__info__self.size()) nip11["self"] = maybeNpub(c.relay__info__self);
+            if (c.relay__info__privacy.size()) nip11["privacy_policy"] = c.relay__info__privacy;
+            if (c.relay__info__terms.size()) nip11["terms_of_service"] = c.relay__info__terms;
+            if (c.relay__info__pushGateway.size()) nip11["push_gateway"] = c.relay__info__pushGateway;
 
             rendered = preGenerateHttpResponse("application/json", tao::json::to_string(nip11));
-            ver = cfg().version();
+            ver = c.version();
         }
 
         return std::string_view(rendered); // memory only valid until next call
@@ -182,7 +186,7 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
                 std::function<std::string(std::string_view)> maybeUrl;
                 std::function<std::string(std::string_view)> maybeNpub;
                 uint64_t uptime;
-            } ctx = { tao::json::to_string(supportedNips()), APP_GIT_VERSION, negentropy::PROTOCOL_VERSION - 0x60, maybeUrl, maybeNpub, (uint64_t)::time(nullptr) - serverStart };
+            } ctx = { tao::json::to_string(supportedNips(cfg())), APP_GIT_VERSION, negentropy::PROTOCOL_VERSION - 0x60, maybeUrl, maybeNpub, (uint64_t)::time(nullptr) - serverStart };
 
             rendered = preGenerateHttpResponse("text/html", ::strfrytmpl::landing(ctx).str);
             ver = cfg().version();
@@ -299,9 +303,9 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
             if (c->ipAddr.size() == 0) LW << "Couldn't parse IP from header " << cfg().relay__realIpHeader << ": " << header;
         }
 
-        auto peerAddr = ws->getAddressBytes();
+        auto peerAddr = ws->getAddressBytes(); // empty if the lookup failed
+        c->peer = PeerAddr(peerAddr);
         if (c->ipAddr.size() == 0) c->ipAddr = peerAddr;
-        else if (c->ipAddr != peerAddr) c->peerAddr = std::move(peerAddr);
 
         ws->setUserData((void*)c);
         connIdToConnection.emplace(connId, c);
@@ -361,7 +365,7 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
         c.stats.bytesDown += length;
         c.stats.bytesDownCompressed += compressedSize;
 
-        tpIngester.dispatch(c.connId, MsgIngester{MsgIngester::ClientMessage{c.connId, c.ipAddr, c.peerAddr, std::string(message, length)}});
+        tpIngester.dispatch(c.connId, MsgIngester{MsgIngester::ClientMessage{c.connId, c.ipAddr, c.peer, std::string(message, length)}});
     });
 
 
@@ -433,8 +437,33 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
             }
         };
 
+        // Is output of this subscription generation still wanted? Re-makes the
+        // read decision of an EVENT if the read policy changed since it was
+        // taken: a revocation applies to everything handed to uWS after the
+        // new config is installed.
+        auto subOutputAllowed = [&](uint64_t connId, const SubId &subId, uint64_t generation, bool terminal,
+                                    const SubOutput *ev, uint64_t kind, int8_t involved, bool grantSub, const ReadPolicy *pol) {
+            auto it = connIdToConnection.find(connId);
+            if (it == connIdToConnection.end()) return false;
+            auto &c = *it->second;
+            auto g = c.subGenerations.find(subId);
+            if (g == c.subGenerations.end() || g->second != generation) return false; // closed or replaced
+            if (terminal) c.subGenerations.erase(g);
+            if (ev && pol->version != ev->policyVer) {
+                if (!pol->allows(kind, involved, ReaderAuth{ c.authed, c.peer }, grantSub)) return false;
+            }
+            return true;
+        };
+
+        std::shared_ptr<const ReadPolicy> pol;
+
         for (auto &newMsg : newMsgs) {
             if (auto msg = std::get_if<MsgWebsocket::Send>(&newMsg.msg)) {
+                if (msg->sub) {
+                    auto &o = *msg->sub;
+                    if (o.isEvent && !pol) pol = ReadRestrictor::policy();
+                    if (!subOutputAllowed(msg->connId, o.subId, o.generation, o.terminal, o.isEvent ? &o : nullptr, o.kind, o.involved, o.grantSub, pol.get())) continue;
+                }
                 doSend(msg->connId, msg->payload, uWS::OpCode::TEXT);
             } else if (auto msg = std::get_if<MsgWebsocket::SendBinary>(&newMsg.msg)) {
                 doSend(msg->connId, msg->payload, uWS::OpCode::BINARY);
@@ -445,7 +474,12 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
                 tempBuf += msg->evJson;
                 tempBuf += "]";
 
+                if (!pol) pol = ReadRestrictor::policy();
+                SubOutput ev{ SubId("x"), 0 };
+                ev.policyVer = msg->policyVer;
+
                 for (auto &item : msg->list) {
+                    if (!subOutputAllowed(item.connId, item.subId, item.generation, false, &ev, msg->kind, item.involved, item.grantSub, pol.get())) continue;
                     PROM_INC_RELAY_MSG("EVENT");
                     auto subIdSv = item.subId.sv();
                     auto *p = tempBuf.data() + MAX_SUBID_SIZE - subIdSv.size();
@@ -453,6 +487,15 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
                     memcpy(p + 10, subIdSv.data(), subIdSv.size());
                     doSend(item.connId, std::string_view(p, 13 + subIdSv.size() + msg->evJson.size()), uWS::OpCode::TEXT);
                 }
+            } else if (auto msg = std::get_if<MsgWebsocket::SubOpen>(&newMsg.msg)) {
+                auto it = connIdToConnection.find(msg->connId);
+                if (it != connIdToConnection.end()) it->second->subGenerations.insert_or_assign(msg->subId, msg->generation);
+            } else if (auto msg = std::get_if<MsgWebsocket::SubClose>(&newMsg.msg)) {
+                auto it = connIdToConnection.find(msg->connId);
+                if (it != connIdToConnection.end()) it->second->subGenerations.erase(msg->subId);
+            } else if (auto msg = std::get_if<MsgWebsocket::SetAuth>(&newMsg.msg)) {
+                auto it = connIdToConnection.find(msg->connId);
+                if (it != connIdToConnection.end()) it->second->authed = msg->authed;
             } else if (std::get_if<MsgWebsocket::GracefulShutdown>(&newMsg.msg)) {
                 if (gracefulShutdown) continue;
                 LW << "Initiating graceful shutdown: " << connIdToConnection.size() << " connections remaining";

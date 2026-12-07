@@ -7,7 +7,7 @@ import WebSocket from "ws";
 import { generateSecretKey, getPublicKey } from "@nostr/tools";
 import { WsClient, waitForRelay } from "../utils/websocketClient.js";
 import { writeConfig, addEvent, cleanDb } from "../utils/relay.js";
-import { signEvent, bytesToHex } from "../utils/events.js";
+import { signEvent, bytesToHex, buildEvent } from "../utils/events.js";
 import ids from "../utils/dummyIds.json" with { type: "json" };
 
 const workDir = path.join(os.tmpdir(), "strfry-tests");
@@ -291,7 +291,7 @@ async function testReloadRemovingKeyRevokes() {
     4_000,
   );
   expect(
-    String(closed[2]).startsWith("restricted:"),
+    closed[2] === "restricted: read grant revoked",
     `revoked REQ closed with restricted: (${closed[2]})`,
   );
   const r = await reqEvents(gwLive, "gw-after", dmFilter);
@@ -322,6 +322,83 @@ async function testReloadNarrowingSourcesRevokes() {
   pass("testReloadNarrowingSourcesRevokes");
 }
 
+// import many events in the background, while the test goes on
+function importInBackground(events) {
+  const proc = spawn("./strfry", ["--config", cfgPath, "import", "--no-verify"], {
+    stdio: ["pipe", "ignore", "ignore"],
+  });
+  proc.stdin.end(events.map((e) => JSON.stringify(e)).join("\n") + "\n");
+  return new Promise((resolve) => proc.once("exit", resolve));
+}
+
+let burstTs = 1_800_000_000;
+
+async function testRevocationDropsQueuedOutput() {
+  await reload({ readers: gateway.pub, sources: "127.0.0.0/8" });
+  const gw = await authed(gateway);
+  gw.send(["REQ", "burst", { kinds: [4] }]);
+  await gw.waitFor((m) => m[0] === "EOSE" && m[1] === "burst", 4_000);
+
+  const events = [];
+  for (let i = 0; i < 2000; i++) {
+    events.push(buildEvent({ sec: ids[2].sec, pub: ids[2].pub, kind: 4, tags: [["p", bob.pub]], content: `burst-${i}`, created_at: burstTs++ }));
+  }
+  const imported = importInBackground(events);
+  await gw.waitFor((m) => m[0] === "EVENT" && m[1] === "burst", 10_000);
+  await reload({ readers: "", sources: "127.0.0.0/8" });
+  await imported;
+
+  const msgs = await gw.collectUntil((m) => m[0] === "CLOSED" && m[1] === "burst", 10_000);
+  const closed = msgs[msgs.length - 1];
+  expect(closed[2] === "restricted: read grant revoked", `CLOSED reason (${closed[2]})`);
+  // nothing for the revoked subscription may follow its CLOSED
+  await delay(1_000);
+  const after = [];
+  while (gw.queue.length) after.push(gw.queue.shift());
+  expect(
+    !after.some((m) => m[1] === "burst"),
+    `output for the revoked subscription after CLOSED (${after.length} msgs)`,
+  );
+  await gw.close();
+  pass("testRevocationDropsQueuedOutput");
+}
+
+async function testSameIdReplacement() {
+  await reload({ readers: gateway.pub, sources: "127.0.0.0/8" });
+  const gw = await authed(gateway);
+  gw.send(["REQ", "dup", dmFilter]);
+  await gw.waitFor((m) => m[0] === "EOSE" && m[1] === "dup", 4_000);
+  // replace the grant REQ by an ordinary one with the same id
+  gw.send(["REQ", "dup", { kinds: [1] }]);
+  await gw.waitFor((m) => m[0] === "EOSE" && m[1] === "dup", 4_000);
+
+  await reload({ readers: "", sources: "127.0.0.0/8" });
+  addEvent(cfgPath, { kind: 4, from: 2, tags: [["p", bob.pub]], content: "dup-dm" });
+  addEvent(cfgPath, { kind: 1, from: 2, content: "dup-public" });
+  const msgs = await gw.collectUntil(
+    (m) => m[0] === "EVENT" && m[1] === "dup" && m[2].content === "dup-public",
+    5_000,
+  );
+  expect(
+    !msgs.some((m) => m[0] === "CLOSED"),
+    "revoking the replaced grant REQ must not close its replacement",
+  );
+  expect(
+    !msgs.some((m) => m[0] === "EVENT" && m[2].kind === 4),
+    "replaced grant REQ delivers nothing",
+  );
+  await gw.close();
+  pass("testSameIdReplacement");
+}
+
+async function testNip11FollowsReload() {
+  await reload({ pushGateway: "https://push2.example.com" });
+  expect((await nip11()).push_gateway === "https://push2.example.com", "push_gateway updated on reload");
+  await reload({});
+  expect(!("push_gateway" in (await nip11())), "push_gateway removed on reload");
+  pass("testNip11FollowsReload");
+}
+
 async function main() {
   console.log("* privileged reader integration tests");
   cleanDb(dbDir);
@@ -348,6 +425,9 @@ async function main() {
     testAuditLine();
     await testReloadRemovingKeyRevokes();
     await testReloadNarrowingSourcesRevokes();
+    await testRevocationDropsQueuedOutput();
+    await testSameIdReplacement();
+    await testNip11FollowsReload();
   } catch (e) {
     throw new Error(`${e && e.stack ? e.stack : e}\n\nRelay logs:\n${relayLogs}`);
   } finally {

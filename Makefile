@@ -36,3 +36,10 @@ test-subid: build/subid_tests
 
 build/subid_tests: test/tests/SubIdTests.cpp build/golpe.h
 	$(CXX) $(CXXFLAGS) $(INCS) $< -o $@
+
+.PHONY: test-readpolicy
+test-readpolicy: build/readpolicy_tests
+	build/readpolicy_tests
+
+build/readpolicy_tests: test/tests/ReadPolicyTests.cpp src/ReadPolicy.h build/golpe.h
+	$(CXX) $(CXXFLAGS) $(INCS) $< -o $@

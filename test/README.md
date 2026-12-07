@@ -14,6 +14,10 @@ Tests should be run from the *root* of the project.
 
     node test/tests/privilegedReadTest.js
 
+Unit tests of the read policy (CIDR parsing, grant revocation bookkeeping):
+
+    make test-readpolicy
+
 ## Fuzz tests
 
 Note that these tests need a well populated DB. For best coverage, use the [wellordered 500k](https://wiki.wellorder.net/wiki/nostr-datasets/) data-set:

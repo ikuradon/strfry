@@ -14,6 +14,13 @@ R"(
 
 
 
+static std::shared_ptr<const ReadPolicy> checkReadPolicy() {
+    std::vector<std::string> warnings;
+    auto policy = ReadRestrictor::buildPolicy(cfg(), &warnings);
+    for (const auto &w : warnings) LW << w;
+    return policy;
+}
+
 static void checkConfig() {
     if (cfg().relay__info__pubkey.size()) {
         try {
@@ -83,6 +90,7 @@ void RelayServer::run() {
     // Monitor for config file reloads
 
     checkConfig();
+    checkReadPolicy();
 
     auto configFileChangeWatcher = hoytech::file_change_monitor(configFile);
 
@@ -92,9 +100,13 @@ void RelayServer::run() {
         try {
             loadConfig(configFile);
             checkConfig();
-            // close subscriptions relying on a privileged-reader grant the new config revoked
-            tpReqWorker.dispatchToAll([]{ return MsgReqWorker{MsgReqWorker::ReadGrantCheck{}}; });
-            tpReqMonitor.dispatchToAll([]{ return MsgReqMonitor{MsgReqMonitor::ReadGrantCheck{}}; });
+            // Close subscriptions relying on a privileged-reader grant this
+            // config revoked. Each thread judges by this exact snapshot, even
+            // if later reloads are installed before it gets to the message.
+            // (Reloads only happen on this thread, so cfg() is the config just loaded.)
+            auto policy = checkReadPolicy();
+            tpReqWorker.dispatchToAll([&]{ return MsgReqWorker{MsgReqWorker::ReadGrantCheck{policy}}; });
+            tpReqMonitor.dispatchToAll([&]{ return MsgReqMonitor{MsgReqMonitor::ReadGrantCheck{policy}}; });
         } catch (std::exception &e) {
             LE << "Error parsing config file, continuing with previous config: " << e.what();
         }
