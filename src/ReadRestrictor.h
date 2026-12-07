@@ -45,7 +45,9 @@ struct ReadRestrictor {
         return true;
     }
 
-    // COUNT of filters naming restricted kinds must be scoped to the AUTHed pubkey
+    // COUNT of filters naming restricted kinds must be scoped to the AUTHed
+    // pubkey. Other restricted events (eg kindless filters) are excluded per
+    // event by the ReqWorker.
     static bool isFilterAllowedToCount(const NostrFilterGroup &fg, Bytes32 pubkey) {
         auto pol = policy();
         if (pol->restrictedKinds.empty()) return true;

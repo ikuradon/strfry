@@ -18,6 +18,10 @@ Unit tests of the read policy (CIDR parsing, grant revocation bookkeeping):
 
     make test-readpolicy
 
+## Restricted COUNT / negentropy tests:
+
+    node test/tests/restrictedCountNegTest.js
+
 ## Fuzz tests
 
 Note that these tests need a well populated DB. For best coverage, use the [wellordered 500k](https://wiki.wellorder.net/wiki/nostr-datasets/) data-set:
