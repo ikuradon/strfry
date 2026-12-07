@@ -196,7 +196,7 @@ public:
         out << "# TYPE strfry_privileged_read_reqs_total counter\n";
         out << "strfry_privileged_read_reqs_total " << privilegedReadReqsTotal.get() << "\n";
 
-        out << "# HELP strfry_privileged_read_events_total Events sent only because of the relay.auth.privilegedReaders grant\n";
+        out << "# HELP strfry_privileged_read_events_total Events selected only because of the relay.auth.privilegedReaders grant\n";
         out << "# TYPE strfry_privileged_read_events_total counter\n";
         out << "strfry_privileged_read_events_total " << privilegedReadEventsTotal.get() << "\n";
 

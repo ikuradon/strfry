@@ -90,7 +90,6 @@ struct NegentropyViews {
 void RelayServer::runNegentropy(ThreadPool<MsgNegentropy>::Thread &thr) {
     QueryScheduler queries;
     NegentropyViews views;
-    flat_hash_map<uint64_t, Bytes32> connIdToAuthedPubkey;
 
     // On error the session is removed: false, and the caller must not touch its view any more
     auto handleReconcile = [&](uint64_t connId, const SubId &subId, negentropy::StorageBase &storage, const std::string &msg) -> bool {
@@ -168,8 +167,7 @@ void RelayServer::runNegentropy(ThreadPool<MsgNegentropy>::Thread &thr) {
         std::sort(view->levIds.begin(), view->levIds.end());
 
         const auto &pol = ReadRestrictor::policy();
-        auto it = connIdToAuthedPubkey.find(sub.connId);
-        ReaderAuth reader{ it == connIdToAuthedPubkey.end() ? Bytes32() : it->second, PeerAddr() };
+        const ReaderAuth reader; // negentropy never sees AUTH: restricted events are left out (and rejected at NEG-OPEN)
 
         for (auto levId : view->levIds) {
             try {
@@ -276,8 +274,6 @@ void RelayServer::runNegentropy(ThreadPool<MsgNegentropy>::Thread &thr) {
 
                     handleReconcile(msg->connId, msg->subId, subStorage, msg->negPayload);
                 }
-            } else if (auto msg = std::get_if<MsgNegentropy::SetAuth>(&newMsg.msg)) {
-                connIdToAuthedPubkey[msg->connId] = msg->authed;
             } else if (auto msg = std::get_if<MsgNegentropy::NegClose>(&newMsg.msg)) {
                 LI << "[" << msg->connId << "] negentropy CLOSE session=" << msg->subId.sv();
 

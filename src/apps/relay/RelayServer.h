@@ -173,11 +173,6 @@ struct MsgNegentropy : NonCopyable {
         std::string negPayload;
     };
 
-    struct SetAuth {
-        uint64_t connId;
-        Bytes32 authed;
-    };
-
     struct NegClose {
         uint64_t connId;
         SubId subId;
@@ -187,7 +182,7 @@ struct MsgNegentropy : NonCopyable {
         uint64_t connId;
     };
 
-    using Var = std::variant<NegOpen, SetAuth, NegMsg, NegClose, CloseConn>;
+    using Var = std::variant<NegOpen, NegMsg, NegClose, CloseConn>;
     Var msg;
     MsgNegentropy(Var &&msg_) : msg(std::move(msg_)) {}
 };
