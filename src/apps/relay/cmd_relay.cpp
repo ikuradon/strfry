@@ -14,11 +14,39 @@ R"(
 
 
 
-static std::shared_ptr<const ReadPolicy> checkReadPolicy() {
+static void checkReadPolicy() {
     std::vector<std::string> warnings;
-    auto policy = ReadRestrictor::buildPolicy(cfg(), &warnings);
+    ReadRestrictor::buildPolicy(cfg(), &warnings);
     for (const auto &w : warnings) LW << w;
-    return policy;
+    ReadRestrictor::policy(); // pin the startup config
+}
+
+// The read policy settings are noReload. golpe keeps their startup values on a
+// reload; say loudly that a changed one needs a restart. Compares the file's
+// own values (not the effective ones, which include --set overrides), and
+// never logs them.
+static const char *readPolicyKeys[] = { "restrictedReadKinds", "restrictReadToInvolvedPubkey", "privilegedReaders", "privilegedReaderSources" };
+
+static std::vector<std::string> readPolicyFileValues(const std::string &configFile) {
+    std::vector<std::string> out;
+    auto raw = loadRawTaoConfig(configFile);
+    for (auto key : readPolicyKeys) {
+        std::string v = "<unset>";
+        if (raw.is_object() && raw.get_object().contains("relay")) {
+            auto &relay = raw.at("relay");
+            if (relay.is_object() && relay.get_object().contains("auth")) {
+                auto &auth = relay.at("auth");
+                if (auth.is_object() && auth.get_object().contains(key)) {
+                    auto &val = auth.at(key);
+                    if (val.is_string()) v = "s:" + val.get_string();
+                    else if (val.is_boolean()) v = val.get_boolean() ? "b:1" : "b:0";
+                    else v = "<other>";
+                }
+            }
+        }
+        out.push_back(std::move(v));
+    }
+    return out;
 }
 
 static void checkConfig() {
@@ -91,6 +119,7 @@ void RelayServer::run() {
 
     checkConfig();
     checkReadPolicy();
+    auto startupReadPolicy = readPolicyFileValues(configFile);
 
     auto configFileChangeWatcher = hoytech::file_change_monitor(configFile);
 
@@ -100,13 +129,12 @@ void RelayServer::run() {
         try {
             loadConfig(configFile);
             checkConfig();
-            // Close subscriptions relying on a privileged-reader grant this
-            // config revoked. Each thread judges by this exact snapshot, even
-            // if later reloads are installed before it gets to the message.
-            // (Reloads only happen on this thread, so cfg() is the config just loaded.)
-            auto policy = checkReadPolicy();
-            tpReqWorker.dispatchToAll([&]{ return MsgReqWorker{MsgReqWorker::ReadGrantCheck{policy}}; });
-            tpReqMonitor.dispatchToAll([&]{ return MsgReqMonitor{MsgReqMonitor::ReadGrantCheck{policy}}; });
+            auto fileReadPolicy = readPolicyFileValues(configFile);
+            for (size_t i = 0; i < fileReadPolicy.size(); i++) {
+                if (fileReadPolicy[i] != startupReadPolicy[i]) {
+                    LW << "relay.auth." << readPolicyKeys[i] << " changed in the config file; restart strfry to apply it (still using the startup value)";
+                }
+            }
         } catch (std::exception &e) {
             LE << "Error parsing config file, continuing with previous config: " << e.what();
         }

@@ -58,7 +58,7 @@ or the pieces:
 The first run seeds `./strfry-db-test-asan/` with ~110k events. `run.sh`:
 
 * starts the relay and runs `slow_client_stress.py` against it;
-* rewrites the config every 5 s (toggling `restrictedReadKinds`), so the
+* rewrites the config every 5 s (toggling `maxFilterLimit`), so the
   relay reloads it under load;
 * sends SIGUSR1 (graceful shutdown) 8 s before the end, with load and
   long-lived connections still open; the relay must then exit 0 by itself

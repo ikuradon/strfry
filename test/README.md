@@ -14,7 +14,7 @@ Tests should be run from the *root* of the project.
 
     node test/tests/privilegedReadTest.js
 
-Unit tests of the read policy (CIDR parsing, grant revocation bookkeeping):
+Unit tests of the read policy (CIDR parsing, privileged-reader matching):
 
     make test-readpolicy
 

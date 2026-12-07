@@ -62,7 +62,6 @@ struct Subscription : NonCopyable {
     uint64_t latestEventId = MAX_U64;
     uint64_t generation = 0; // per connection, increases with every REQ/COUNT (a REQ re-using a subId replaces it)
     bool usesReadGrant = false; // relies on relay.auth.privilegedReaders (see ReadPolicy)
-    uint64_t grantPolicyVer = 0; // read policy version usesReadGrant was decided under
 };
 
 
@@ -70,8 +69,7 @@ struct ConnIdSubId {
     uint64_t connId;
     SubId subId;
     uint64_t generation = 0;
-    int8_t involved = -1; // see ReadPolicy::allows()
-    bool grantSub = false;
+    bool grantSub = false; // Subscription::usesReadGrant
 };
 
 using RecipientList = std::vector<ConnIdSubId>;

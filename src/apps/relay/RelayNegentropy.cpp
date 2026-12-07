@@ -9,7 +9,6 @@
 
 struct NegentropyViews {
     struct MemoryView {
-        std::string readKey; // ReadPolicy::readKey the events were filtered under
         std::string initialMsg;
         negentropy::storage::Vector storageVector;
         std::vector<uint64_t> levIds;
@@ -26,7 +25,7 @@ struct NegentropyViews {
     using ConnViews = flat_hash_map<SubId, UserView>;
     flat_hash_map<uint64_t, ConnViews> conns; // connId -> subId -> UserView
 
-    bool addMemoryView(uint64_t connId, const SubId &subId, const std::string &readKey, const std::string &initialMsg) {
+    bool addMemoryView(uint64_t connId, const SubId &subId, const std::string &initialMsg) {
         {
             auto *existing = findView(connId, subId);
             if (existing) removeView(connId, subId);
@@ -39,7 +38,7 @@ struct NegentropyViews {
             return false;
         }
 
-        connViews.try_emplace(subId, UserView{ MemoryView{ readKey, initialMsg, } });
+        connViews.try_emplace(subId, UserView{ MemoryView{ initialMsg, } });
 
         return true;
     }
@@ -126,13 +125,6 @@ void RelayServer::runNegentropy(ThreadPool<MsgNegentropy>::Thread &thr) {
         return true;
     };
 
-    auto closeSession = [&](uint64_t connId, const SubId &subId, std::string_view reason) {
-        PROM_INC_RELAY_MSG("NEG-ERR");
-        sendToConn(connId, tao::json::to_string(tao::json::value::array({ "NEG-ERR", subId.str(), reason })));
-        queries.removeSub(connId, subId);
-        views.removeView(connId, subId);
-    };
-
 
     queries.ensureExists = false;
 
@@ -175,8 +167,7 @@ void RelayServer::runNegentropy(ThreadPool<MsgNegentropy>::Thread &thr) {
 
         std::sort(view->levIds.begin(), view->levIds.end());
 
-        auto pol = ReadRestrictor::policy();
-        view->readKey = pol->readKey;
+        const auto &pol = ReadRestrictor::policy();
         auto it = connIdToAuthedPubkey.find(sub.connId);
         ReaderAuth reader{ it == connIdToAuthedPubkey.end() ? Bytes32() : it->second, PeerAddr() };
 
@@ -185,7 +176,7 @@ void RelayServer::runNegentropy(ThreadPool<MsgNegentropy>::Thread &thr) {
                 auto ev = lookupEventByLevId(txn, levId);
                 PackedEventView packed(ev.buf);
 
-                if (pol->decide(packed, reader, false).allowed)
+                if (pol.decide(packed, reader, false).allowed)
                 view->storageVector.insert(packed.created_at(), packed.id());
             } catch (std::exception &) {
                 // levId was deleted when query was paused
@@ -226,10 +217,10 @@ void RelayServer::runNegentropy(ThreadPool<MsgNegentropy>::Thread &thr) {
                 queries.removeSub(connId, subId);
                 views.removeView(connId, subId);
 
-                // A precomputed tree isn't filtered per event: only use it if
-                // its filter can't match a restricted kind
-                auto pol = ReadRestrictor::policy();
-                if (treeId && pol->mayMatchRestricted(msg->sub.filterGroup)) treeId = std::nullopt;
+                // A precomputed tree isn't filtered per event: only use it if its
+                // filter can't match a restricted kind (the ingester already
+                // rejects such filters, this is a second line of defence)
+                if (treeId && ReadRestrictor::policy().mayMatchRestricted(msg->sub.filterGroup)) treeId = std::nullopt;
 
                 LI << "[" << connId << "] negentropy NEW session=" << subId.sv() << " bytesIn=" << msg->negPayload.size() << " tree=" << (treeId ? std::to_string(*treeId) : "NONE");
 
@@ -249,7 +240,7 @@ void RelayServer::runNegentropy(ThreadPool<MsgNegentropy>::Thread &thr) {
                         sendNoticeError(connId, std::string("too many concurrent REQs"));
                     }
 
-                    if (!views.addMemoryView(connId, subId, pol->readKey, msg->negPayload)) {
+                    if (!views.addMemoryView(connId, subId, msg->negPayload)) {
                         queries.removeSub(connId, subId);
                         sendNoticeError(connId, std::string("too many concurrent NEG requests"));
                     }
@@ -271,23 +262,13 @@ void RelayServer::runNegentropy(ThreadPool<MsgNegentropy>::Thread &thr) {
 
                 LI << "[" << msg->connId << "] negentropy RECV session=" << msg->subId.sv() << " bytesIn=" << msg->negPayload.size();
 
-                auto pol = ReadRestrictor::policy();
-
                 if (auto *view = std::get_if<NegentropyViews::MemoryView>(userView)) {
                     if (!view->storageVector.sealed) {
                         sendNoticeError(msg->connId, "negentropy error: got NEG-MSG before NEG-OPEN complete");
                         continue;
                     }
-                    if (view->readKey != pol->readKey) {
-                        closeSession(msg->connId, msg->subId, "closed: read policy changed");
-                        continue;
-                    }
                     handleReconcile(msg->connId, msg->subId, view->storageVector, msg->negPayload);
                 } else if (auto *view = std::get_if<NegentropyViews::StatelessView>(userView)) {
-                    if (pol->mayMatchRestricted(view->sub.filterGroup)) {
-                        closeSession(msg->connId, msg->subId, "closed: read policy changed");
-                        continue;
-                    }
                     negentropy::storage::BTreeLMDB storage(txn, negentropyDbi, view->treeId);
 
                     const auto &f = view->sub.filterGroup.filters.at(0);

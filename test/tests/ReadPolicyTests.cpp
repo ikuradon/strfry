@@ -34,8 +34,8 @@ const std::string readerHex = "7e7e9c42a91bfef19fa929e5fda1b72e0ebc1a4c1141673e2
 const std::string otherHex  = "1e7e9c42a91bfef19fa929e5fda1b72e0ebc1a4c1141673e2794234d86addf4e";
 const Bytes32 reader(from_hex(readerHex));
 
-std::shared_ptr<const ReadPolicy> policy(uint64_t ver, std::string readers, std::string sources) {
-    return ReadPolicy::make(ver, { 4, 1059 }, true, readers, sources);
+std::shared_ptr<const ReadPolicy> policy(std::string readers, std::string sources) {
+    return ReadPolicy::make({ 4, 1059 }, true, readers, sources);
 }
 
 void testCidrParsing() {
@@ -85,23 +85,23 @@ void testCidrMatching() {
 }
 
 void testPrivilegedReader() {
-    auto p = policy(1, readerHex, "0.0.0.0/0, ::/0");
+    auto p = policy(readerHex, "0.0.0.0/0, ::/0");
     check(p->isPrivilegedReader(reader, PeerAddr(ip("198.51.100.7"))), "listed key, allowed peer");
     check(!p->isPrivilegedReader(reader, PeerAddr()), "unknown peer is never privileged");
     check(!p->isPrivilegedReader(reader, PeerAddr(std::string_view("abc"))), "malformed peer is never privileged");
     check(!p->isPrivilegedReader(Bytes32(), PeerAddr(ip("192.0.2.1"))), "no AUTH");
     check(!p->isPrivilegedReader(Bytes32(from_hex(otherHex)), PeerAddr(ip("192.0.2.1"))), "other key");
 
-    check(!policy(1, readerHex, "")->isPrivilegedReader(reader, PeerAddr(ip("192.0.2.1"))), "no sources: off");
-    check(!policy(1, "", "0.0.0.0/0")->isPrivilegedReader(reader, PeerAddr(ip("192.0.2.1"))), "no readers: off");
+    check(!policy(readerHex, "")->isPrivilegedReader(reader, PeerAddr(ip("192.0.2.1"))), "no sources: off");
+    check(!policy("", "0.0.0.0/0")->isPrivilegedReader(reader, PeerAddr(ip("192.0.2.1"))), "no readers: off");
 
     std::vector<std::string> warnings;
-    auto w = ReadPolicy::make(1, { 4 }, true, "zz " + readerHex.substr(2) + " " + readerHex, "bogus ::ffff:1.2.3.4/32 192.0.2.1", &warnings);
+    auto w = ReadPolicy::make({ 4 }, true, "zz " + readerHex.substr(2) + " " + readerHex, "bogus ::ffff:1.2.3.4/32 192.0.2.1", &warnings);
     check(w->privilegedReaders.size() == 1 && w->privilegedReaderSources.size() == 1 && warnings.size() == 4, "invalid entries skipped with warnings");
 }
 
 void testAllows() {
-    auto p = policy(1, readerHex, "192.0.2.0/24");
+    auto p = policy(readerHex, "192.0.2.0/24");
     ReaderAuth privileged{ reader, PeerAddr(ip("192.0.2.1")) };
     ReaderAuth outside{ reader, PeerAddr(ip("198.51.100.1")) };
     bool via = false;
@@ -115,54 +115,6 @@ void testAllows() {
     check(!p->allows(4, 0, outside, true), "grant needs an allowed peer");
 }
 
-void testTracker() {
-    ReaderAuth r{ reader, PeerAddr(ip("192.0.2.1")) };
-    auto getReader = [&](uint64_t) -> const ReaderAuth & { return r; };
-    auto granted = [](uint64_t v){ return policy(v, readerHex, "192.0.2.0/24"); };
-    auto removed = [](uint64_t v){ return policy(v, "", "192.0.2.0/24"); };
-    SubId sid("s");
-
-    {
-        // decided under v1, removal v2 and restoration v3 both processed before the handoff
-        ReadGrantTracker t;
-        t.onReload(removed(2), getReader);
-        t.onReload(granted(3), getReader);
-        check(!t.admit(1, sid, 7, 1, r, *granted(3)), "handoff after revoke+restore is closed");
-    }
-    {
-        // handoff first (current policy already restored), then the queued removal
-        ReadGrantTracker t;
-        check(t.admit(1, sid, 7, 1, r, *granted(3)), "handoff admitted");
-        auto rev = t.onReload(removed(2), getReader);
-        check(rev.size() == 1 && std::get<2>(rev[0]) == 7, "queued removal closes the generation");
-        check(t.onReload(granted(3), getReader).empty() && !t.find(1, sid), "restore doesn't reopen");
-    }
-    {
-        // decided under the restored policy v3: the older removal v2 doesn't apply
-        ReadGrantTracker t;
-        t.add(1, sid, 8, 3);
-        check(t.onReload(removed(2), getReader).empty(), "older removal ignored for newer decision");
-        check(t.onReload(removed(4), getReader).size() == 1, "newer removal applies");
-    }
-    {
-        // replacement: an older generation is removed, the new one kept
-        ReadGrantTracker t;
-        t.add(1, sid, 5, 1);
-        t.remove(1, sid, 6);
-        check(!t.find(1, sid), "old generation retired");
-        t.add(1, sid, 6, 1);
-        t.remove(1, sid, 6);
-        check(t.uses(1, sid, 6) && !t.uses(1, sid, 5), "new generation kept");
-    }
-    {
-        // more reloads than retained: unknown history fails closed
-        ReadGrantTracker t;
-        for (uint64_t v = 2; v < 2 + ReadGrantTracker::maxChecks + 1; v++) t.onReload(granted(v), getReader);
-        check(!t.admit(1, sid, 1, 1, r, *granted(100)), "pruned history fails closed");
-        check(t.admit(1, sid, 1, 90, r, *granted(100)), "recent decision admitted");
-    }
-}
-
 } // namespace
 
 int main() {
@@ -170,7 +122,6 @@ int main() {
     testCidrMatching();
     testPrivilegedReader();
     testAllows();
-    testTracker();
 
     if (failures) {
         std::cerr << failures << " ReadPolicy test(s) failed\n";

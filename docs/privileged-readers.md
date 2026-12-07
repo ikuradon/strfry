@@ -42,11 +42,21 @@ Disclose it in the relay's terms and NIP-11 `description` before enabling it.
 * `info.pushGateway`: default `""`. Adds a top-level `push_gateway` string to
   the NIP-11 document.
 
-All three are reloaded with the rest of the config file; no restart needed.
+`privilegedReaders`, `privilegedReaderSources`, `restrictedReadKinds` and
+`restrictReadToInvolvedPubkey` are read once, at startup, and are **not**
+reloaded: a change takes effect when strfry is restarted. If one of them
+differs in the config file at a reload, strfry keeps the startup value and
+logs a warning (the values themselves are never logged):
+
+    relay.auth.privilegedReaders changed in the config file; restart strfry to apply it (still using the startup value)
+
+(The check compares the file with the file strfry started with, so `--set`
+overrides don't trigger it.) `info.pushGateway` is reloaded with the rest of
+the config file.
 
 ## What the grant allows
 
-A connection is privileged when, at the time of the check:
+A connection is privileged when:
 
 1. it has completed NIP-42 AUTH as a pubkey listed in `privilegedReaders`, and
 2. the TCP peer address of its socket is inside `privilegedReaderSources`.
@@ -56,9 +66,19 @@ whether or not it is involved, for any filter (`{"kinds":[1059],"#p":[...]}`
 for other users, or no `authors`/`#p` at all). Everything else is unchanged:
 
 * Without AUTH, or from any other address, the key gets the ordinary behaviour.
-* `COUNT` and negentropy (`NEG-OPEN`) are not covered: they keep the
-  ordinary rules (for both, restricted events are only counted or listed for
-  a client that may read them).
+* `COUNT` and negentropy (`NEG-OPEN`) are not covered. A `COUNT` or
+  `NEG-OPEN` whose filter can match a restricted kind (it names one, or has no
+  `kinds` at all, eg `{}` or `{"authors":[...]}`) is rejected for everyone,
+  privileged, involved or not:
+
+      ["CLOSED", "<id>", "restricted: count of restricted kinds is not supported"]
+      ["NEG-ERR", "<id>", "restricted: negentropy of restricted kinds is not supported"]
+
+  A count or a set reconciliation can't leave events out without disclosing
+  something about them (limits, totals), so they are not offered. With the
+  default `restrictedReadKinds` this includes full-database negentropy sync
+  (`{}`): sync named non-restricted kinds instead. Negentropy never sees
+  `AUTH` either, so it could not serve restricted kinds to anybody.
 * Writes are not affected.
 
 ### Source address
@@ -78,35 +98,28 @@ the gateway and strfry are attached to.
 
 ## Revocation
 
-Whether a `REQ` relies on the grant is decided when it arrives. After that the
-grant is checked again, against one snapshot of the current config per
-decision:
+There is no revocation at runtime. To revoke a key (or narrow
+`privilegedReaderSources`), change the config file and restart strfry; the
+restart closes every connection. A reload never widens or narrows the grant.
 
-* for every restricted event of such a subscription, when it is selected, and
-* again when it is handed to the socket library, if the config changed since
-  it was selected. Output handed to the socket library before the new config
-  was installed may still reach the client; nothing after.
+## Subscription ids, `CLOSE` and replacement
 
-When a config reload removes the key, or narrows `privilegedReaderSources` so
-that the connection's address no longer qualifies, every open subscription of
-that connection that relies on the grant is closed with
+`REQ` and `COUNT` share one subscription-id namespace per connection. A `REQ`
+or `COUNT` that re-uses the id of an open subscription replaces it, and a
+`CLOSE` ends it. This also holds when the new `REQ`/`COUNT` is rejected
+(`auth-required:`, `restricted:`, `bad req:`): the old subscription ends all
+the same.
 
-    ["CLOSED", "<subscription id>", "restricted: read grant revoked"]
-
-Each reload is judged by its own config, so a removal followed quickly by a
-restoration still closes the subscriptions opened before the removal.
-Subscriptions that do not rely on the grant (for example a filter scoped to the
-gateway's own pubkey, or one with no restricted kinds) stay open. The
-connection itself stays open; new `REQ`s get the ordinary behaviour.
-
-A `REQ` that re-uses a subscription id replaces the old subscription at once:
-nothing of the old one (events, `EOSE`, `CLOSED`) is sent after the new `REQ`
-was received, and a revocation of the old one never closes the new one.
-
+The cutoff is the moment strfry's ingester thread processes the new message
+(`CLOSE`, or the replacing `REQ`/`COUNT`) and queues the subscription's end
+for the websocket thread. Output of the old subscription (events, `EOSE`,
+`CLOSED`, `NOTICE`) that other threads queued for the websocket thread before
+that point is still sent, and may reach the client after it sent the message;
+output queued after it is dropped.
 ## Audit and metrics
 
 Each `REQ` that relies on the grant writes one log line when its stored-event
-query ends (`EOSE`), or earlier if it is closed, replaced, revoked or the
+query ends (`EOSE`), or earlier if it is closed, replaced or the
 connection drops:
 
     event=privileged_read conn=42 pubkey=1a2b3c4d filters="kinds=4,1059 authors=0 #p=2" results=17 end=eose
@@ -114,12 +127,15 @@ connection drops:
 * `pubkey`: the first 8 hex characters of the privileged reader's pubkey.
 * `filters`: per filter (separated by `;`), the kinds (`*` if none) and the
   number of `authors` and `#p` values. The values themselves are never logged.
-* `results`: stored events sent only because of the grant.
-* `end`: `eose`, `close`, `replaced`, `revoked`, `rejected` (too many REQs) or
-  `disconnect`.
+* `results`: stored events selected for the client only because of the
+  grant. These are selections: an event that is selected and then dropped
+  (the subscription was closed or replaced before it was sent, or the
+  connection went away) is still counted, so `results` can exceed what the
+  client received.
+* `end`: `eose`, `close` (also a rejected replacement), `replaced`, `rejected`
+  (too many REQs) or `disconnect`.
 
-A revocation logs `event=privileged_read_revoked conn=... pubkey=...` per closed
-subscription. These audit lines never contain event content, tag values or
+These audit lines never contain event content, tag values or
 recipient pubkeys. This is not true of strfry's log as a whole: the opt-in
 `relay.logging.dumpIn*` options log whole messages, including filters and
 event payloads.
@@ -127,8 +143,9 @@ event payloads.
 Prometheus counters (`/metrics`):
 
 * `strfry_privileged_read_reqs_total`: REQs that relied on the grant.
-* `strfry_privileged_read_events_total`: events (stored and live) sent only
-  because of the grant.
+* `strfry_privileged_read_events_total`: events (stored and live) selected
+  only because of the grant. Like `results`, these are selections, not
+  deliveries.
 
 ## NIP-70 protected events
 

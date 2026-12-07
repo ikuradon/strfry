@@ -7,7 +7,7 @@ import WebSocket from "ws";
 import { generateSecretKey, getPublicKey } from "@nostr/tools";
 import { WsClient, waitForRelay } from "../utils/websocketClient.js";
 import { writeConfig, addEvent, cleanDb } from "../utils/relay.js";
-import { signEvent, bytesToHex, buildEvent } from "../utils/events.js";
+import { signEvent, bytesToHex } from "../utils/events.js";
 import ids from "../utils/dummyIds.json" with { type: "json" };
 
 const workDir = path.join(os.tmpdir(), "strfry-tests");
@@ -39,6 +39,7 @@ function config({
   sources = "",
   realIpHeader = "",
   pushGateway = "",
+  kinds = "4, 1059",
 } = {}) {
   return `
 db = "${dbDir}/"
@@ -53,7 +54,7 @@ relay {
   auth {
     enabled = true
     serviceUrl = "wss://relay.test"
-    restrictedReadKinds = "4, 1059"
+    restrictedReadKinds = "${kinds}"
     restrictReadToInvolvedPubkey = true
     privilegedReaders = "${readers}"
     privilegedReaderSources = "${sources}"
@@ -74,20 +75,45 @@ relay {
 }
 
 let relayLogs = "";
-let reloads = 0;
+let relay = null;
+let currentCfg = {};
 
+const configDone = /CONFIG: (successfully installed|no changes detected)/g;
+
+// The read policy keys are only read at startup: a new setting needs a new relay
+async function startRelay(cfg) {
+  currentCfg = cfg;
+  writeConfig(config(cfg), cfgPath);
+  relay = spawn("./strfry", ["--config", cfgPath, "relay"], {
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  relay.stdout.on("data", (d) => (relayLogs += d.toString()));
+  relay.stderr.on("data", (d) => (relayLogs += d.toString()));
+  await waitForRelay(wsUrl);
+}
+
+async function stopRelay() {
+  if (!relay) return;
+  const r = relay;
+  relay = null;
+  r.kill("SIGTERM");
+  await Promise.race([new Promise((resolve) => r.once("exit", resolve)), delay(2_000)]);
+  if (r.exitCode === null) r.kill("SIGKILL");
+  await delay(200);
+}
+
+async function restartRelay(cfg) {
+  await stopRelay();
+  await startRelay(cfg);
+}
+
+// Rewrites the config file of the running relay and waits for the reload
 async function reload(cfg) {
-  const before = (relayLogs.match(/CONFIG: successfully installed/g) || [])
-    .length;
+  const before = (relayLogs.match(configDone) || []).length;
   writeConfig(config(cfg), cfgPath);
   const deadline = Date.now() + 10_000;
   while (Date.now() < deadline) {
-    const n = (relayLogs.match(/CONFIG: successfully installed/g) || []).length;
-    if (n > before) {
-      reloads++;
-      await delay(200); // let the ReadGrantCheck messages be processed
-      return;
-    }
+    if ((relayLogs.match(configDone) || []).length > before) return;
     await delay(50);
   }
   throw new Error("config reload not applied");
@@ -144,18 +170,19 @@ function auditLines() {
 }
 
 async function testOffByDefault() {
+  await restartRelay({});
   const gw = await authed(gateway);
   let r = await reqEvents(gw, "off-default", dmFilter);
   expect(r.events.length === 0, "no privileged read with default config");
-
-  const info = await nip11();
-  expect(!("push_gateway" in info), "NIP-11 push_gateway omitted by default");
+  expect(!("push_gateway" in (await nip11())), "NIP-11 push_gateway omitted by default");
+  await gw.close();
 
   // a key without any source is still off
-  await reload({ readers: gateway.pub });
-  r = await reqEvents(gw, "off-no-sources", dmFilter);
+  await restartRelay({ readers: gateway.pub });
+  const gw2 = await authed(gateway);
+  r = await reqEvents(gw2, "off-no-sources", dmFilter);
   expect(r.events.length === 0, "privilegedReaders without sources is off");
-  await gw.close();
+  await gw2.close();
   expect(auditLines().length === 0, "no audit line while off");
   pass("testOffByDefault");
 }
@@ -163,7 +190,7 @@ async function testOffByDefault() {
 async function testForgedForwardedForRejected() {
   // only 192.0.2.0/24 is allowed; the client is really 127.0.0.1 but claims
   // to be 192.0.2.10 in the header strfry uses as the client IP
-  await reload({
+  await restartRelay({
     readers: gateway.pub,
     sources: "192.0.2.0/24",
     realIpHeader: "x-forwarded-for",
@@ -176,14 +203,16 @@ async function testForgedForwardedForRejected() {
   pass("testForgedForwardedForRejected");
 }
 
-async function testAuthRequired() {
+const grantCfg = {
   // invalid entries are skipped, a bare address is a single host
-  await reload({
-    readers: `zz, ${gateway.pub.slice(2)} ${gateway.pub}`,
-    sources: "bogus, 192.0.2.0/33 2001:db8::/32,127.0.0.1",
-    realIpHeader: "x-forwarded-for",
-    pushGateway: "https://push.example.com",
-  });
+  readers: `zz, ${gateway.pub.slice(2)} ${gateway.pub}`,
+  sources: "bogus, 192.0.2.0/33 2001:db8::/32,127.0.0.1",
+  realIpHeader: "x-forwarded-for",
+  pushGateway: "https://push.example.com",
+};
+
+async function testAuthRequired() {
+  await restartRelay(grantCfg);
   const c = await connect();
   const r = await reqEvents(c, "no-auth", dmFilter);
   expect(
@@ -204,7 +233,7 @@ async function testNonPrivilegedUnchanged() {
   pass("testNonPrivilegedUnchanged");
 }
 
-let gwLive; // kept open for the revocation test
+let gwLive; // kept open for the reload test
 
 async function testPrivilegedReadsAnyRecipient() {
   const info = await nip11();
@@ -228,27 +257,19 @@ async function testPrivilegedReadsAnyRecipient() {
   r = await reqEvents(gw, "gw-p", { ...dmFilter, "#p": [alice.pub, bob.pub] });
   expect(r.events.length === restrictedSeedCount, "by #p of other recipients");
 
-  // COUNT keeps today's rule
+  // COUNT of restricted kinds is refused for everyone, the grant included
   gw.send(["COUNT", "gw-count", dmFilter]);
   const cnt = await gw.waitFor((m) => m[1] === "gw-count");
   expect(
-    cnt[0] === "CLOSED" && String(cnt[2]).includes("count-failed"),
-    "COUNT is not covered by the grant",
+    cnt[0] === "CLOSED" && String(cnt[2]).startsWith("restricted:"),
+    `COUNT is not covered by the grant (${cnt[2]})`,
   );
 
   // live events after EOSE
   gw.send(["REQ", "gw-live", dmFilter]);
   await gw.waitFor((m) => m[0] === "EOSE" && m[1] === "gw-live", 4_000);
-  addEvent(cfgPath, {
-    kind: 4,
-    from: 2,
-    tags: [["p", bob.pub]],
-    content: SECRET + "-live",
-  });
-  const live = await gw.waitFor(
-    (m) => m[0] === "EVENT" && m[1] === "gw-live",
-    5_000,
-  );
+  addEvent(cfgPath, { kind: 4, from: 2, tags: [["p", bob.pub]], content: SECRET + "-live" });
+  const live = await gw.waitFor((m) => m[0] === "EVENT" && m[1] === "gw-live", 5_000);
   expect(live[2].content === SECRET + "-live", "live restricted event");
   gwLive = gw;
 
@@ -263,7 +284,7 @@ async function testPrivilegedReadsAnyRecipient() {
 
 function testAuditLine() {
   const lines = auditLines().filter((l) => l.includes("event=privileged_read "));
-  // gw-all, gw-p (EOSE) ; gw-live logs at its EOSE too
+  // gw-all, gw-p, gw-live: one line each, at EOSE
   expect(lines.length === 3, `one audit line per privileged REQ (${lines.length})`);
   const prefix = gateway.pub.slice(0, 8);
   const all = lines.find((l) => l.includes('filters="kinds=4,1059 authors=0 #p=0"'));
@@ -284,87 +305,31 @@ function testAuditLine() {
   pass("testAuditLine");
 }
 
-async function testReloadRemovingKeyRevokes() {
-  await reload({ readers: "", sources: "127.0.0.0/8" });
-  const closed = await gwLive.waitFor(
-    (m) => m[0] === "CLOSED" && m[1] === "gw-live",
-    4_000,
-  );
-  expect(
-    closed[2] === "restricted: read grant revoked",
-    `revoked REQ closed with restricted: (${closed[2]})`,
-  );
-  const r = await reqEvents(gwLive, "gw-after", dmFilter);
-  expect(r.events.length === 0, "no privileged read after the key is removed");
-  await gwLive.close();
-  pass("testReloadRemovingKeyRevokes");
-}
-
-async function testReloadNarrowingSourcesRevokes() {
-  await reload({ readers: gateway.pub, sources: "127.0.0.0/8" });
-  const gw = await authed(gateway);
-  gw.send(["REQ", "gw-live2", dmFilter]);
-  await gw.waitFor((m) => m[0] === "EOSE" && m[1] === "gw-live2", 4_000);
-  // a subscription scoped to the reader itself doesn't use the grant: stays open
-  gw.send(["REQ", "gw-own", { ...dmFilter, "#p": [gateway.pub] }]);
-  await gw.waitFor((m) => m[0] === "EOSE" && m[1] === "gw-own", 4_000);
-
-  await reload({ readers: gateway.pub, sources: "192.0.2.0/24" });
-  const closed = await gw.waitFor((m) => m[0] === "CLOSED", 4_000);
-  expect(
-    closed[1] === "gw-live2" && String(closed[2]).startsWith("restricted:"),
-    "narrowed sources close the grant REQ",
-  );
-  addEvent(cfgPath, { kind: 4, from: 2, tags: [["p", gateway.pub]], content: "to-gateway" });
-  const own = await gw.waitFor((m) => m[1] === "gw-own", 5_000);
-  expect(own[0] === "EVENT" && own[2].content === "to-gateway", "own REQ still open");
-  await gw.close();
-  pass("testReloadNarrowingSourcesRevokes");
-}
-
-// import many events in the background, while the test goes on
-function importInBackground(events) {
-  const proc = spawn("./strfry", ["--config", cfgPath, "import", "--no-verify"], {
-    stdio: ["pipe", "ignore", "ignore"],
-  });
-  proc.stdin.end(events.map((e) => JSON.stringify(e)).join("\n") + "\n");
-  return new Promise((resolve) => proc.once("exit", resolve));
-}
-
-let burstTs = 1_800_000_000;
-
-async function testRevocationDropsQueuedOutput() {
-  await reload({ readers: gateway.pub, sources: "127.0.0.0/8" });
-  const gw = await authed(gateway);
-  gw.send(["REQ", "burst", { kinds: [4] }]);
-  await gw.waitFor((m) => m[0] === "EOSE" && m[1] === "burst", 4_000);
-
-  const events = [];
-  for (let i = 0; i < 2000; i++) {
-    events.push(buildEvent({ sec: ids[2].sec, pub: ids[2].pub, kind: 4, tags: [["p", bob.pub]], content: `burst-${i}`, created_at: burstTs++ }));
+async function testReloadDoesNotChangeReadPolicy() {
+  // the read policy keys are startup-only: a reload warns and changes nothing
+  const warningsBefore = (relayLogs.match(/restart strfry to apply/g) || []).length;
+  await reload({ ...grantCfg, readers: "", sources: "192.0.2.0/24", kinds: "4" });
+  const warnings = relayLogs.split("\n").filter((l) => l.includes("restart strfry to apply")).slice(warningsBefore);
+  for (const key of ["privilegedReaders", "privilegedReaderSources", "restrictedReadKinds"]) {
+    expect(warnings.some((l) => l.includes(key) && l.includes("WARN")), `restart warning for ${key}`);
   }
-  const imported = importInBackground(events);
-  await gw.waitFor((m) => m[0] === "EVENT" && m[1] === "burst", 10_000);
-  await reload({ readers: "", sources: "127.0.0.0/8" });
-  await imported;
+  for (const l of warnings) expect(!l.includes(gateway.pub), "warning doesn't log the keys");
 
-  const msgs = await gw.collectUntil((m) => m[0] === "CLOSED" && m[1] === "burst", 10_000);
-  const closed = msgs[msgs.length - 1];
-  expect(closed[2] === "restricted: read grant revoked", `CLOSED reason (${closed[2]})`);
-  // nothing for the revoked subscription may follow its CLOSED
-  await delay(1_000);
-  const after = [];
-  while (gw.queue.length) after.push(gw.queue.shift());
-  expect(
-    !after.some((m) => m[1] === "burst"),
-    `output for the revoked subscription after CLOSED (${after.length} msgs)`,
-  );
-  await gw.close();
-  pass("testRevocationDropsQueuedOutput");
+  addEvent(cfgPath, { kind: 4, from: 2, tags: [["p", bob.pub]], content: SECRET + "-after-reload" });
+  const live = await gwLive.waitFor((m) => m[1] === "gw-live", 5_000);
+  expect(live[0] === "EVENT" && live[2].content === SECRET + "-after-reload", "open grant REQ unaffected by reload");
+  const r = await reqEvents(gwLive, "gw-after", { kinds: [1059] });
+  expect(r.events.length === 1, "new grant REQ still allowed, kind 1059 still restricted");
+  const anon = await connect();
+  const r2 = await reqEvents(anon, "anon-1059", { kinds: [1059] });
+  expect(r2.closed && String(r2.closed[2]).startsWith("auth-required:"), "kind 1059 still restricted after reload");
+  await anon.close();
+  await gwLive.close();
+  await reload(grantCfg);
+  pass("testReloadDoesNotChangeReadPolicy");
 }
 
 async function testSameIdReplacement() {
-  await reload({ readers: gateway.pub, sources: "127.0.0.0/8" });
   const gw = await authed(gateway);
   gw.send(["REQ", "dup", dmFilter]);
   await gw.waitFor((m) => m[0] === "EOSE" && m[1] === "dup", 4_000);
@@ -372,29 +337,43 @@ async function testSameIdReplacement() {
   gw.send(["REQ", "dup", { kinds: [1] }]);
   await gw.waitFor((m) => m[0] === "EOSE" && m[1] === "dup", 4_000);
 
-  await reload({ readers: "", sources: "127.0.0.0/8" });
   addEvent(cfgPath, { kind: 4, from: 2, tags: [["p", bob.pub]], content: "dup-dm" });
   addEvent(cfgPath, { kind: 1, from: 2, content: "dup-public" });
   const msgs = await gw.collectUntil(
     (m) => m[0] === "EVENT" && m[1] === "dup" && m[2].content === "dup-public",
     5_000,
   );
-  expect(
-    !msgs.some((m) => m[0] === "CLOSED"),
-    "revoking the replaced grant REQ must not close its replacement",
-  );
-  expect(
-    !msgs.some((m) => m[0] === "EVENT" && m[2].kind === 4),
-    "replaced grant REQ delivers nothing",
-  );
+  expect(!msgs.some((m) => m[0] === "CLOSED"), "replacement stays open");
+  expect(!msgs.some((m) => m[0] === "EVENT" && m[2].kind === 4), "replaced grant REQ delivers nothing");
   await gw.close();
   pass("testSameIdReplacement");
 }
 
+async function testRejectedReplacementRetiresOld() {
+  const gw = await authed(gateway);
+  gw.send(["REQ", "rej", dmFilter]);
+  await gw.waitFor((m) => m[0] === "EOSE" && m[1] === "rej", 4_000);
+  // a rejected COUNT with the same id still ends the REQ
+  gw.send(["COUNT", "rej", dmFilter]);
+  const closed = await gw.waitFor((m) => m[1] === "rej", 4_000);
+  expect(closed[0] === "CLOSED" && String(closed[2]).startsWith("restricted:"), "COUNT rejected");
+
+  addEvent(cfgPath, { kind: 4, from: 2, tags: [["p", bob.pub]], content: "rej-dm" });
+  gw.send(["REQ", "probe", { kinds: [4] }]);
+  const msgs = await gw.collectUntil((m) => m[0] === "EOSE" && m[1] === "probe", 5_000);
+  expect(msgs.some((m) => m[1] === "probe" && m[2]?.content === "rej-dm"), "probe sees the new DM");
+  await delay(500);
+  const after = [...msgs];
+  while (gw.queue.length) after.push(gw.queue.shift());
+  expect(!after.some((m) => m[1] === "rej"), "nothing for the rejected id after its CLOSED");
+  await gw.close();
+  pass("testRejectedReplacementRetiresOld");
+}
+
 async function testNip11FollowsReload() {
-  await reload({ pushGateway: "https://push2.example.com" });
+  await reload({ ...grantCfg, pushGateway: "https://push2.example.com" });
   expect((await nip11()).push_gateway === "https://push2.example.com", "push_gateway updated on reload");
-  await reload({});
+  await reload({ ...grantCfg, pushGateway: "" });
   expect(!("push_gateway" in (await nip11())), "push_gateway removed on reload");
   pass("testNip11FollowsReload");
 }
@@ -409,34 +388,21 @@ async function main() {
   addEvent(cfgPath, { kind: 4, from: 1, tags: [["p", bob.pub]], content: SECRET });
   addEvent(cfgPath, { kind: 1059, from: 2, tags: [["p", alice.pub]], content: SECRET });
 
-  const relay = spawn("./strfry", ["--config", cfgPath, "relay"], {
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  relay.stdout.on("data", (d) => (relayLogs += d.toString()));
-  relay.stderr.on("data", (d) => (relayLogs += d.toString()));
-
   try {
-    await waitForRelay(wsUrl);
     await testOffByDefault();
     await testForgedForwardedForRejected();
     await testAuthRequired();
     await testNonPrivilegedUnchanged();
     await testPrivilegedReadsAnyRecipient();
     testAuditLine();
-    await testReloadRemovingKeyRevokes();
-    await testReloadNarrowingSourcesRevokes();
-    await testRevocationDropsQueuedOutput();
+    await testReloadDoesNotChangeReadPolicy();
     await testSameIdReplacement();
+    await testRejectedReplacementRetiresOld();
     await testNip11FollowsReload();
   } catch (e) {
     throw new Error(`${e && e.stack ? e.stack : e}\n\nRelay logs:\n${relayLogs}`);
   } finally {
-    relay.kill("SIGTERM");
-    await Promise.race([
-      new Promise((resolve) => relay.once("exit", resolve)),
-      delay(2_000),
-    ]);
-    if (relay.exitCode === null) relay.kill("SIGKILL");
+    await stopRelay();
   }
   if (process.env.DUMP_RELAY_LOGS) console.log(relayLogs);
   console.log("All privileged reader tests passed!");

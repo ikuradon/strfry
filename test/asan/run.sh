@@ -71,8 +71,9 @@ while kill -0 $SPID 2>/dev/null; do
     fi
     NOW=$(( $(date +%s) - T0 ))
     if [ "${RELOAD:-1}" != 0 ] && [ $NOW -lt $((DUR - 10)) ] && [ $((NOW % 5)) = 2 ] && [ $RELOADS_SENT -lt $((NOW / 5 + 1)) ]; then
-        # alternate restrictedReadKinds so every rewrite is a real change
-        if grep -q '"4, 1059"' "$RCONF"; then sed -i 's/"4, 1059"/"4, 1059, 7"/' "$RCONF"; else sed -i 's/"4, 1059, 7"/"4, 1059"/' "$RCONF"; fi
+        # alternate a reloadable key so every rewrite is a real change
+        # (the read policy keys, eg restrictedReadKinds, are startup-only)
+        if grep -q 'maxFilterLimit = 100000$' "$RCONF"; then sed -i 's/maxFilterLimit = 100000$/maxFilterLimit = 100001/' "$RCONF"; else sed -i 's/maxFilterLimit = 100001$/maxFilterLimit = 100000/' "$RCONF"; fi
         RELOADS_SENT=$((RELOADS_SENT + 1))
     fi
     if [ "${SIGUSR1:-1}" != 0 ] && [ $SIGNALLED = 0 ] && [ $NOW -ge $((DUR - 8)) ]; then

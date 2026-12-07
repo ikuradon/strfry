@@ -30,7 +30,6 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
         uint64_t connectedTimestamp;
         std::string ipAddr;
         PeerAddr peer; // socket peer address (ipAddr may come from relay.realIpHeader)
-        Bytes32 authed; // NIP-42
         flat_hash_map<SubId, uint64_t> subGenerations; // current generation of each open subscription
         struct Stats {
             uint64_t bytesUp = 0;
@@ -437,33 +436,21 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
             }
         };
 
-        // Is output of this subscription generation still wanted? Re-makes the
-        // read decision of an EVENT if the read policy changed since it was
-        // taken: a revocation applies to everything handed to uWS after the
-        // new config is installed.
-        auto subOutputAllowed = [&](uint64_t connId, const SubId &subId, uint64_t generation, bool terminal,
-                                    const SubOutput *ev, uint64_t kind, int8_t involved, bool grantSub, const ReadPolicy *pol) {
+        // Is output of this subscription generation still wanted? Output of a
+        // subscription closed or replaced by the time this thread sees it is dropped.
+        auto subOutputAllowed = [&](uint64_t connId, const SubId &subId, uint64_t generation, bool terminal) {
             auto it = connIdToConnection.find(connId);
             if (it == connIdToConnection.end()) return false;
             auto &c = *it->second;
             auto g = c.subGenerations.find(subId);
             if (g == c.subGenerations.end() || g->second != generation) return false; // closed or replaced
             if (terminal) c.subGenerations.erase(g);
-            if (ev && pol->version != ev->policyVer) {
-                if (!pol->allows(kind, involved, ReaderAuth{ c.authed, c.peer }, grantSub)) return false;
-            }
             return true;
         };
 
-        std::shared_ptr<const ReadPolicy> pol;
-
         for (auto &newMsg : newMsgs) {
             if (auto msg = std::get_if<MsgWebsocket::Send>(&newMsg.msg)) {
-                if (msg->sub) {
-                    auto &o = *msg->sub;
-                    if (o.isEvent && !pol) pol = ReadRestrictor::policy();
-                    if (!subOutputAllowed(msg->connId, o.subId, o.generation, o.terminal, o.isEvent ? &o : nullptr, o.kind, o.involved, o.grantSub, pol.get())) continue;
-                }
+                if (msg->sub && !subOutputAllowed(msg->connId, msg->sub->subId, msg->sub->generation, msg->sub->terminal)) continue;
                 doSend(msg->connId, msg->payload, uWS::OpCode::TEXT);
             } else if (auto msg = std::get_if<MsgWebsocket::SendBinary>(&newMsg.msg)) {
                 doSend(msg->connId, msg->payload, uWS::OpCode::BINARY);
@@ -474,12 +461,8 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
                 tempBuf += msg->evJson;
                 tempBuf += "]";
 
-                if (!pol) pol = ReadRestrictor::policy();
-                SubOutput ev{ SubId("x"), 0 };
-                ev.policyVer = msg->policyVer;
-
                 for (auto &item : msg->list) {
-                    if (!subOutputAllowed(item.connId, item.subId, item.generation, false, &ev, msg->kind, item.involved, item.grantSub, pol.get())) continue;
+                    if (!subOutputAllowed(item.connId, item.subId, item.generation, false)) continue;
                     PROM_INC_RELAY_MSG("EVENT");
                     auto subIdSv = item.subId.sv();
                     auto *p = tempBuf.data() + MAX_SUBID_SIZE - subIdSv.size();
@@ -493,9 +476,6 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
             } else if (auto msg = std::get_if<MsgWebsocket::SubClose>(&newMsg.msg)) {
                 auto it = connIdToConnection.find(msg->connId);
                 if (it != connIdToConnection.end()) it->second->subGenerations.erase(msg->subId);
-            } else if (auto msg = std::get_if<MsgWebsocket::SetAuth>(&newMsg.msg)) {
-                auto it = connIdToConnection.find(msg->connId);
-                if (it != connIdToConnection.end()) it->second->authed = msg->authed;
             } else if (std::get_if<MsgWebsocket::GracefulShutdown>(&newMsg.msg)) {
                 if (gracefulShutdown) continue;
                 LW << "Initiating graceful shutdown: " << connIdToConnection.size() << " connections remaining";

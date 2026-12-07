@@ -384,7 +384,7 @@ Note that the tree starts empty. To populate it, use the `negentropy build` comm
 
 Now negentropy queries for kind 0 (optionally including `since`/`until`) can be performed efficiently and statelessly.
 
-A tree isn't filtered per event, so the relay only uses one for a query whose filter can't match any of `relay.auth.restrictedReadKinds` (eg `{"kinds":[0]}`). Other queries, including `{}`, are computed in memory, with restricted events left out for clients that may not read them.
+A negentropy query (or a `COUNT`) whose filter can match any of `relay.auth.restrictedReadKinds` is rejected with a `restricted:` reason, for every client. With the default `restrictedReadKinds = "4, 1059"` this includes `{}` (full-database sync): sync named kinds instead, eg `{"kinds":[0]}`. `relay.auth.restrictedReadKinds` and `relay.auth.restrictReadToInvolvedPubkey` are read at startup only.
 
 
 

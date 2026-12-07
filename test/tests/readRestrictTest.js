@@ -48,8 +48,8 @@ async function testRestrictedReqAndCountRequireAuth({ wsUrl, client }) {
     (m) => m[0] === "CLOSED" && m[1] === "restricted-count",
   );
   expect(
-    String(closedCount[2]).startsWith("auth-required:"),
-    "COUNT must be closed with auth-required",
+    String(closedCount[2]).startsWith("restricted:"),
+    "COUNT of restricted kinds must be closed with restricted",
   );
   pass("testRestrictedReqAndCountRequireAuth");
 }
@@ -135,7 +135,7 @@ async function testReqMonitorFiltersRestrictedLiveEvents({ wsUrl, client }) {
   pass("testReqMonitorFiltersRestrictedLiveEvents");
 }
 
-function testNegentropyMixedFilterBlocksRestrictedWithoutAuth({ wsUrl }) {
+function syncRejected(filter, wsUrl) {
   cleanDb(syncDbDir);
   writeConfig(config(syncDbDir, 40555), syncCfgPath);
 
@@ -146,60 +146,23 @@ function testNegentropyMixedFilterBlocksRestrictedWithoutAuth({ wsUrl }) {
       "sync",
       wsUrl,
       "--filter",
-      '{"kinds":[1,4]}',
+      filter,
       "--print-missing",
       "--timeout",
       "10",
     ],
     { stdio: ["ignore", "pipe", "pipe"] },
-  );
-
-  if (syncRes.status !== 0) {
-    throw new Error(
-      `mixed negentropy sync failed: ${syncRes.stderr || syncRes.stdout}`,
-    );
-  }
-
-  const needLines = syncRes.stdout
-    .trim()
-    .split("\n")
-    .filter((line) => line.startsWith("need,"));
-  expect(
-    needLines.length === 2,
-    "mixed negentropy sync should only expose non-restricted event ids",
-  );
-  pass("testNegentropyMixedFilterBlocksRestrictedWithoutAuth");
-}
-
-function testNegentropyRestrictedFilterRequiresAuth({ wsUrl }) {
-  cleanDb(syncDbDir);
-  writeConfig(config(syncDbDir, 40555), syncCfgPath);
-
-  const syncRes = runStrfry(
-    [
-      "--config",
-      syncCfgPath,
-      "sync",
-      wsUrl,
-      "--filter",
-      '{"kinds":[4]}',
-      "--print-missing",
-      "--timeout",
-      "10",
-    ],
-    { stdio: ["ignore", "pipe", "pipe"] },
-  );
-
-  expect(
-    syncRes.status !== 0,
-    "restricted negentropy sync should fail without auth",
   );
   const logs = `${syncRes.stdout}\n${syncRes.stderr}`;
-  expect(
-    logs.includes("NEG-ERR") && logs.includes("auth-required"),
-    "restricted negentropy sync should fail with auth-required NEG-ERR",
-  );
-  pass("testNegentropyRestrictedFilterRequiresAuth");
+  return syncRes.status !== 0 && logs.includes("NEG-ERR") && logs.includes("restricted:");
+}
+
+function testNegentropyOfRestrictedKindsRejected({ wsUrl }) {
+  // a filter that can match a restricted kind is rejected outright
+  for (const filter of ['{"kinds":[1,4]}', '{"kinds":[4]}', '{"authors":["' + ids[0].pub + '"]}']) {
+    expect(syncRejected(filter, wsUrl), `negentropy ${filter} should fail with a restricted NEG-ERR`);
+  }
+  pass("testNegentropyOfRestrictedKindsRejected");
 }
 
 // post auth
@@ -261,8 +224,8 @@ async function testRestrictedFilterCountAuthenticatedNotScoped({
     4_000,
   );
   expect(
-    count[0] === "COUNT",
-    "COUNT must be successful when authenticated and restrictReadToInvolvedPubkey is false",
+    count[0] === "CLOSED" && String(count[2]).startsWith("restricted:"),
+    "COUNT of restricted kinds is rejected even when authenticated",
   );
   pass("testRestrictedFilterCountAuthenticatedNotScoped");
 }
@@ -286,34 +249,32 @@ async function testOnlyReturnsMyOwnEventsIfInvolvedRequired({ wsUrl, client }) {
   pass("testOnlyReturnsMyOwnEventsIfInvolvedRequired");
 }
 
-async function testCountFailsWhenFilterNotFullyScopedIfInvolvedRequired({
-  wsUrl,
-  client,
-}) {
-  client.send(["COUNT", "failing-count", { kinds: [4] }]);
-
-  const msg = await client.waitFor((m) => m[1] === "failing-count");
-
-  expect(String(msg[2]).includes("count-failed"));
-
-  pass("testCountFailsWhenFilterNotFullyScopedIfInvolvedRequired");
+async function testCountRejectedEvenWhenFullyScoped({ wsUrl, client }) {
+  for (const filter of [{ kinds: [4] }, { kinds: [4], authors: [ids[0].pub] }, {}]) {
+    client.send(["COUNT", "scoped-count", filter]);
+    const msg = await client.waitFor((m) => m[1] === "scoped-count");
+    expect(
+      msg[0] === "CLOSED" && String(msg[2]).startsWith("restricted:"),
+      `COUNT ${JSON.stringify(filter)} must be rejected`,
+    );
+  }
+  pass("testCountRejectedEvenWhenFullyScoped");
 }
 
-async function testCountSuccessfulWhenFilterFullyScoped({ wsUrl, client }) {
-  client.send([
-    "COUNT",
-    "succeeding-count",
-    { kinds: [4], authors: [ids[0].pub] },
-  ]);
+async function testCountUnrestrictedKindsStillWork({ wsUrl, client }) {
+  client.send(["COUNT", "public-count", { kinds: [1], authors: [ids[0].pub] }]);
+  const msg = await client.waitFor((m) => m[1] === "public-count");
+  expect(Number.isFinite(msg[2]?.count), "COUNT of unrestricted kinds returns a number");
+  pass("testCountUnrestrictedKindsStillWork");
+}
 
-  const msg = await client.waitFor((m) => m[1] === "succeeding-count");
-
-  expect(
-    Number.isFinite(msg[2].count),
-    "returned count should be a valid number",
-  );
-
-  pass("testCountSuccessFulWhenFilterFullyScoped");
+async function authenticate(client) {
+  client.send(["REQ", "trigger-auth", { kinds: [4] }]);
+  const challenge = await client.waitFor((m) => m[0] === "AUTH");
+  await client.waitFor((m) => m[0] === "CLOSED" && m[1] === "trigger-auth");
+  client.send(["AUTH", signEvent(challenge[1], "wss://relay.test", ids[0].sec)]);
+  const ok = await client.waitFor((m) => m[0] === "OK");
+  expect(ok[2] === true, `AUTH failed: ${ok[3]}`);
 }
 
 function expect(cond, msg) {
@@ -336,21 +297,25 @@ async function main() {
       await testCountUnrestrictedAllowed({ wsUrl, client });
       await testReqWorkerFiltersRestrictedInitialScan({ wsUrl, client });
       await testReqMonitorFiltersRestrictedLiveEvents({ wsUrl, client });
-      testNegentropyMixedFilterBlocksRestrictedWithoutAuth({ wsUrl });
-      testNegentropyRestrictedFilterRequiresAuth({ wsUrl });
+      testNegentropyOfRestrictedKindsRejected({ wsUrl });
       await testRestrictedFilterReturnsAllIfAuthenticatedAndInvolvementNotRequired(
         { wsUrl, client },
       );
       await testRestrictedFilterCountAuthenticatedNotScoped({ wsUrl, client });
-      writeConfig(config(relayDbDir, relayPort, true), relayCfgPath);
-      console.log("Writing new config, wait...");
-      await new Promise((resolve) => setTimeout(resolve, 3000));
+    },
+  });
+
+  // the read policy is read at startup only: a different one needs a restart
+  writeConfig(config(relayDbDir, relayPort, true), relayCfgPath);
+  await runRelaySuite({
+    relayConfigPath: relayCfgPath,
+    relayPort: relayPort,
+    relayDbPath: relayDbDir,
+    tests: async ({ wsUrl, client }) => {
+      await authenticate(client);
       await testOnlyReturnsMyOwnEventsIfInvolvedRequired({ wsUrl, client });
-      await testCountFailsWhenFilterNotFullyScopedIfInvolvedRequired({
-        wsUrl,
-        client,
-      });
-      await testCountSuccessfulWhenFilterFullyScoped({ wsUrl, client });
+      await testCountRejectedEvenWhenFullyScoped({ wsUrl, client });
+      await testCountUnrestrictedKindsStillWork({ wsUrl, client });
     },
   });
   console.log("All read restriction tests passed!");

@@ -33,14 +33,6 @@ struct SubOutput {
     SubId subId;
     uint64_t generation;
     bool terminal = false; // the subscription ends with this message (COUNT, CLOSED, ...)
-
-    // For an EVENT: the read decision is re-made at send time if the read
-    // policy changed since it was taken (see ReadPolicy::allows())
-    bool isEvent = false;
-    uint64_t policyVer = 0;
-    uint64_t kind = 0;
-    int8_t involved = -1;
-    bool grantSub = false;
 };
 
 struct MsgWebsocket : NonCopyable {
@@ -58,8 +50,6 @@ struct MsgWebsocket : NonCopyable {
     struct SendEventToBatch {
         RecipientList list;
         std::string evJson;
-        uint64_t policyVer;
-        uint64_t kind;
     };
 
     struct GracefulShutdown {
@@ -78,12 +68,7 @@ struct MsgWebsocket : NonCopyable {
         SubId subId;
     };
 
-    struct SetAuth {
-        uint64_t connId;
-        Bytes32 authed;
-    };
-
-    using Var = std::variant<Send, SendBinary, SendEventToBatch, GracefulShutdown, SubOpen, SubClose, SetAuth>;
+    using Var = std::variant<Send, SendBinary, SendEventToBatch, GracefulShutdown, SubOpen, SubClose>;
     Var msg;
     MsgWebsocket(Var &&msg_) : msg(std::move(msg_)) {}
 };
@@ -142,11 +127,7 @@ struct MsgReqWorker : NonCopyable {
         uint64_t connId;
     };
 
-    struct ReadGrantCheck { // config reloaded
-        std::shared_ptr<const ReadPolicy> policy;
-    };
-
-    using Var = std::variant<NewSub, SetAuth, RemoveSub, CloseConn, ReadGrantCheck>;
+    using Var = std::variant<NewSub, SetAuth, RemoveSub, CloseConn>;
     Var msg;
     MsgReqWorker(Var &&msg_) : msg(std::move(msg_)) {}
 };
@@ -174,11 +155,7 @@ struct MsgReqMonitor : NonCopyable {
     struct DBChange {
     };
 
-    struct ReadGrantCheck { // config reloaded
-        std::shared_ptr<const ReadPolicy> policy;
-    };
-
-    using Var = std::variant<NewSub, SetAuth, RemoveSub, CloseConn, DBChange, ReadGrantCheck>;
+    using Var = std::variant<NewSub, SetAuth, RemoveSub, CloseConn, DBChange>;
     Var msg;
     MsgReqMonitor(Var &&msg_) : msg(std::move(msg_)) {}
 };
@@ -246,6 +223,7 @@ struct RelayServer {
     void ingesterProcessEvent(lmdb::txn &txn, RelayServerCtx &rsctx, uint64_t connId, std::string ipAddr, const tao::json::value &origJson, std::vector<MsgWriter> &output);
     void ingesterProcessReq(lmdb::txn &txn, RelayServerCtx &rsctx, uint64_t connId, const tao::json::value &arr, bool countOnly, std::string &outSubIdStr);
     void ingesterProcessClose(lmdb::txn &txn, uint64_t connId, const tao::json::value &arr);
+    void retireSub(uint64_t connId, std::string_view subIdStr); // ends a subscription (CLOSE, rejected replacement)
     void ingesterProcessAuth(RelayServerCtx &rsctx, uint64_t connId, const PeerAddr &peer, const tao::json::value &eventJson);
     void ingesterProcessNegentropy(lmdb::txn &txn, RelayServerCtx &rsctx, uint64_t connId, const tao::json::value &origJson);
 
@@ -273,7 +251,7 @@ struct RelayServer {
         hubTrigger->send();
     }
 
-    void sendEvent(const Subscription &sub, std::string_view evJson, uint64_t policyVer, uint64_t kind, int8_t involved) {
+    void sendEvent(const Subscription &sub, std::string_view evJson) {
         PROM_INC_RELAY_MSG("EVENT");
         auto subIdSv = sub.subId.sv();
 
@@ -286,17 +264,11 @@ struct RelayServer {
         reply += evJson;
         reply += "]";
 
-        SubOutput out{ sub.subId, sub.generation };
-        out.isEvent = true;
-        out.policyVer = policyVer;
-        out.kind = kind;
-        out.involved = involved;
-        out.grantSub = sub.usesReadGrant;
-        sendToSub(sub.connId, out, std::move(reply));
+        sendToSub(sub.connId, SubOutput{ sub.subId, sub.generation }, std::move(reply));
     }
 
-    void sendEventToBatch(RecipientList &&list, std::string &&evJson, uint64_t policyVer, uint64_t kind) {
-        tpWebsocket.dispatch(0, MsgWebsocket{MsgWebsocket::SendEventToBatch{std::move(list), std::move(evJson), policyVer, kind}});
+    void sendEventToBatch(RecipientList &&list, std::string &&evJson) {
+        tpWebsocket.dispatch(0, MsgWebsocket{MsgWebsocket::SendEventToBatch{std::move(list), std::move(evJson)}});
         hubTrigger->send();
     }
 

@@ -57,7 +57,10 @@ void RelayServer::runIngester(ThreadPool<MsgIngester>::Thread &thr) {
                             try {
                                 ingesterProcessReq(txn, rsctx, msg->connId, arr, cmd == "COUNT", subIdStr);
                             } catch (std::exception &e) {
-                                if (subIdStr.size()) sendClosedError(msg->connId, subIdStr, std::string("bad req: ") + e.what());
+                                if (subIdStr.size()) {
+                                    retireSub(msg->connId, subIdStr);
+                                    sendClosedError(msg->connId, subIdStr, std::string("bad req: ") + e.what());
+                                }
                                 else sendNoticeError(msg->connId, std::string("bad req: ") + e.what());
                             }
                         } else if (cmd == "CLOSE") {
@@ -230,9 +233,14 @@ void RelayServer::ingesterProcessReq(lmdb::txn &txn, RelayServerCtx &rsctx, uint
     bool shouldRejectReq = false;
 
     if (countOnly) {
-        // COUNT can't be filtered per event, so a restricted-kind filter must be
-        // scoped to the client's own pubkeys via authors/#p.
-        shouldRejectReq = !ReadRestrictor::isFilterAllowedToCount(filterGroup, isAuthed ? it->second.authed : Bytes32());
+        // A count can't be filtered per event without disclosing something
+        // (limits, totals): COUNTs that could match a restricted kind are
+        // rejected for everyone.
+        if (ReadRestrictor::policy().mayMatchRestricted(filterGroup)) {
+            retireSub(connId, outSubIdStr);
+            sendClosed(connId, outSubIdStr, "restricted: count of restricted kinds is not supported");
+            return;
+        }
     } else {
         // if the filter group contains no filter that has a kind that is not restricted,
         // that means an unauthenticated client won't be able to see anything
@@ -242,14 +250,14 @@ void RelayServer::ingesterProcessReq(lmdb::txn &txn, RelayServerCtx &rsctx, uint
     }
 
     if (shouldRejectReq) {
+        retireSub(connId, outSubIdStr);
+
         if (!hasSession) {
             auto challenge = rsctx.challengeGenerator.get();
             rsctx.connIdToAuthSession.emplace(connId, challenge);
             LI << "[" << connId << "] Requesting initial AUTH";
             sendAuthChallenge(connId, challenge);
             sendClosed(connId, outSubIdStr, "auth-required: requested filter requires authentication");
-        } else if (countOnly && isAuthed) {
-            sendClosedError(connId, outSubIdStr, "count-failed: can only count events you are involved in");
         } else {
             auto challenge = it->second.challengeSv();
             sendAuthChallenge(connId, challenge);
@@ -270,9 +278,21 @@ void RelayServer::ingesterProcessReq(lmdb::txn &txn, RelayServerCtx &rsctx, uint
 void RelayServer::ingesterProcessClose(lmdb::txn &txn, uint64_t connId, const tao::json::value &arr) {
     if (arr.get_array().size() != 2) throw herr("arr too small/big");
 
-    SubId subId(jsonGetString(arr[1], "CLOSE subscription id was not a string"));
-    tpWebsocket.dispatch(0, MsgWebsocket{MsgWebsocket::SubClose{connId, subId}}); // drops its queued output
-    tpReqWorker.dispatch(connId, MsgReqWorker{MsgReqWorker::RemoveSub{connId, subId}});
+    SubId subId(jsonGetString(arr[1], "CLOSE subscription id was not a string")); // throws if invalid
+    retireSub(connId, subId.sv());
+}
+
+void RelayServer::retireSub(uint64_t connId, std::string_view subIdStr) {
+    std::optional<SubId> subId;
+    try {
+        subId.emplace(subIdStr);
+    } catch (std::exception &) {
+        return; // never a valid subscription id
+    }
+
+    // the websocket thread first: it drops the subscription's queued output
+    tpWebsocket.dispatch(0, MsgWebsocket{MsgWebsocket::SubClose{connId, *subId}});
+    tpReqWorker.dispatch(connId, MsgReqWorker{MsgReqWorker::RemoveSub{connId, *subId}});
 }
 
 static std::string normalizeRelayUrl(std::string_view url) {
@@ -326,8 +346,6 @@ void RelayServer::ingesterProcessAuth(RelayServerCtx &rsctx, uint64_t connId, co
 
     // set the connection as authenticated with this pubkey
     as.markAuthed(packed.pubkey());
-    // the websocket thread first: it re-checks events against it at send time
-    tpWebsocket.dispatch(0, MsgWebsocket{MsgWebsocket::SetAuth{connId, packed.pubkey()}});
     tpReqWorker.dispatch(connId, MsgReqWorker{MsgReqWorker::SetAuth{connId, ReaderAuth{packed.pubkey(), peer}}});
     tpReqMonitor.dispatch(connId, MsgReqMonitor{MsgReqMonitor::SetAuth{connId, ReaderAuth{packed.pubkey(), peer}}});
     PrometheusMetrics::getInstance().authSuccessTotal.inc();
@@ -355,30 +373,16 @@ void RelayServer::ingesterProcessNegentropy(lmdb::txn &txn, RelayServerCtx &rsct
 
         NostrFilterGroup filter(filterJson, maxFilterLimit);
 
-        // if the filter group contains no filter that has a kind that is not restricted,
-        // that means an unauthenticated client won't be able to see anything
-        if (ReadRestrictor::isFilterGroupFullyRestricted(filter)) {
-            auto it = rsctx.connIdToAuthSession.find(connId);
-            bool hasSession = it != rsctx.connIdToAuthSession.end();
-            bool isAuthed = hasSession && !it->second.authed.isNull();
-            if (!isAuthed) {
-                std::string challenge;
-                if (!hasSession) {
-                    challenge = rsctx.challengeGenerator.get();
-                    rsctx.connIdToAuthSession.emplace(connId, challenge);
-                    LI << "[" << connId << "] Requesting initial AUTH";
-                } else {
-                    challenge = it->second.challengeSv();
-                }
-                sendAuthChallenge(connId, challenge);
-                PROM_INC_RELAY_MSG("NEG-ERR");
-                sendToConn(connId, tao::json::to_string(tao::json::value::array({
-                    "NEG-ERR",
-                    subscriptionStr,
-                    "auth-required: requested filter requires authentication"
-                })));
-                return;
-            }
+        // Like COUNT: a negentropy set of restricted kinds can't be
+        // filtered without disclosing something, so it's rejected for everyone
+        if (ReadRestrictor::policy().mayMatchRestricted(filter)) {
+            PROM_INC_RELAY_MSG("NEG-ERR");
+            sendToConn(connId, tao::json::to_string(tao::json::value::array({
+                "NEG-ERR",
+                subscriptionStr,
+                "restricted: negentropy of restricted kinds is not supported"
+            })));
+            return;
         }
 
         Subscription sub(connId, subscriptionStr, std::move(filter));
