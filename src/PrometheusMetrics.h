@@ -114,6 +114,8 @@ public:
     Counter authSuccessTotal;
     Counter authFailureTotal;
     Gauge authenticatedConnections;
+    Counter privilegedReadReqsTotal;
+    Counter privilegedReadEventsTotal;
 
     // Generate Prometheus text format output
     std::string render() const {
@@ -189,6 +191,14 @@ public:
         out << "# HELP strfry_authenticated_connections_current Current number of AUTHed connections\n";
         out << "# TYPE strfry_authenticated_connections_current gauge\n";
         out << "strfry_authenticated_connections_current " << authenticatedConnections.get() << "\n";
+
+        out << "# HELP strfry_privileged_read_reqs_total REQs that relied on the relay.auth.privilegedReaders grant\n";
+        out << "# TYPE strfry_privileged_read_reqs_total counter\n";
+        out << "strfry_privileged_read_reqs_total " << privilegedReadReqsTotal.get() << "\n";
+
+        out << "# HELP strfry_privileged_read_events_total Events sent only because of the relay.auth.privilegedReaders grant\n";
+        out << "# TYPE strfry_privileged_read_events_total counter\n";
+        out << "strfry_privileged_read_events_total " << privilegedReadEventsTotal.get() << "\n";
 
         return out.str();
     }

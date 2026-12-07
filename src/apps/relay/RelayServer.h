@@ -21,6 +21,7 @@
 #include "Decompressor.h"
 #include "PrometheusMetrics.h"
 #include "AuthSession.h"
+#include "ReadRestrictor.h"
 
 
 
@@ -53,6 +54,7 @@ struct MsgIngester : NonCopyable {
     struct ClientMessage {
         uint64_t connId;
         std::string ipAddr;
+        std::string peerAddr; // TCP peer address, empty when same as ipAddr
         std::string payload;
     };
 
@@ -90,7 +92,7 @@ struct MsgReqWorker : NonCopyable {
 
     struct SetAuth {
         uint64_t connId;
-        Bytes32 authed;
+        ReaderAuth reader;
     };
 
     struct RemoveSub {
@@ -102,7 +104,10 @@ struct MsgReqWorker : NonCopyable {
         uint64_t connId;
     };
 
-    using Var = std::variant<NewSub, SetAuth, RemoveSub, CloseConn>;
+    struct ReadGrantCheck { // config reloaded
+    };
+
+    using Var = std::variant<NewSub, SetAuth, RemoveSub, CloseConn, ReadGrantCheck>;
     Var msg;
     MsgReqWorker(Var &&msg_) : msg(std::move(msg_)) {}
 };
@@ -114,7 +119,7 @@ struct MsgReqMonitor : NonCopyable {
 
     struct SetAuth {
         uint64_t connId;
-        Bytes32 authed;
+        ReaderAuth reader;
     };
 
     struct RemoveSub {
@@ -129,7 +134,10 @@ struct MsgReqMonitor : NonCopyable {
     struct DBChange {
     };
 
-    using Var = std::variant<NewSub, SetAuth, RemoveSub, CloseConn, DBChange>;
+    struct ReadGrantCheck { // config reloaded
+    };
+
+    using Var = std::variant<NewSub, SetAuth, RemoveSub, CloseConn, DBChange, ReadGrantCheck>;
     Var msg;
     MsgReqMonitor(Var &&msg_) : msg(std::move(msg_)) {}
 };
@@ -196,7 +204,7 @@ struct RelayServer {
     void ingesterProcessEvent(lmdb::txn &txn, RelayServerCtx &rsctx, uint64_t connId, std::string ipAddr, const tao::json::value &origJson, std::vector<MsgWriter> &output);
     void ingesterProcessReq(lmdb::txn &txn, RelayServerCtx &rsctx, uint64_t connId, const tao::json::value &arr, bool countOnly, std::string &outSubIdStr);
     void ingesterProcessClose(lmdb::txn &txn, uint64_t connId, const tao::json::value &arr);
-    void ingesterProcessAuth(RelayServerCtx &rsctx, uint64_t connId, const tao::json::value &eventJson);
+    void ingesterProcessAuth(RelayServerCtx &rsctx, uint64_t connId, const std::string &peerAddr, const tao::json::value &eventJson);
     void ingesterProcessNegentropy(lmdb::txn &txn, RelayServerCtx &rsctx, uint64_t connId, const tao::json::value &origJson);
 
     void runWriter(ThreadPool<MsgWriter>::Thread &thr);
@@ -256,6 +264,14 @@ struct RelayServer {
         PROM_INC_RELAY_MSG("CLOSED");
         LI << "sending closed to [" << connId << "]: " << payload;
         auto reply = tao::json::value::array({ "CLOSED", subId, std::string("ERROR: ") + payload });
+        tpWebsocket.dispatch(0, MsgWebsocket{MsgWebsocket::Send{connId, std::move(tao::json::to_string(reply))}});
+        hubTrigger->send();
+    }
+
+    // CLOSED with a NIP-01 machine-readable reason (no "ERROR: " prefix)
+    void sendClosed(uint64_t connId, const SubId &subId, std::string_view reason) {
+        PROM_INC_RELAY_MSG("CLOSED");
+        auto reply = tao::json::value::array({ "CLOSED", subId.str(), reason });
         tpWebsocket.dispatch(0, MsgWebsocket{MsgWebsocket::Send{connId, std::move(tao::json::to_string(reply))}});
         hubTrigger->send();
     }

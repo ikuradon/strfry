@@ -17,7 +17,42 @@ void RelayServer::runReqMonitor(ThreadPool<MsgReqMonitor>::Thread &thr) {
 
     Decompressor decomp;
     ActiveMonitors monitors;
-    flat_hash_map<uint64_t, Bytes32> connIdToAuthedPubkey;
+    flat_hash_map<uint64_t, ReaderAuth> connIdToReader;
+    const ReaderAuth noReader;
+
+    auto getReader = [&](uint64_t connId) -> const ReaderAuth & {
+        auto it = connIdToReader.find(connId);
+        return it == connIdToReader.end() ? noReader : it->second;
+    };
+
+    // Subscriptions relying on the privileged-reader grant (Subscription::usesReadGrant)
+    flat_hash_map<uint64_t, flat_hash_set<SubId>> grantSubs;
+
+    auto usesReadGrant = [&](uint64_t connId, const SubId &subId) {
+        auto it = grantSubs.find(connId);
+        return it != grantSubs.end() && it->second.contains(subId);
+    };
+
+    auto eraseGrantSub = [&](uint64_t connId, const SubId &subId) {
+        auto it = grantSubs.find(connId);
+        if (it == grantSubs.end()) return;
+        it->second.erase(subId);
+        if (it->second.empty()) grantSubs.erase(it);
+    };
+
+    auto mayRead = [&](const PackedEventView &packed, uint64_t connId, bool grant) {
+        auto &reader = getReader(connId);
+        bool viaGrant = false;
+        bool ok = ReadRestrictor::shouldSendToSubscriber(packed, reader.pubkey, grant && ReadRestrictor::isPrivilegedReader(reader), &viaGrant);
+        if (viaGrant) PrometheusMetrics::getInstance().privilegedReadEventsTotal.inc();
+        return ok;
+    };
+
+    auto revokeGrant = [&](uint64_t connId, const SubId &subId) {
+        LI << "event=privileged_read_revoked conn=" << connId
+           << " pubkey=" << to_hex(getReader(connId).pubkey.sv()).substr(0, 8);
+        sendClosed(connId, subId, "restricted: read grant revoked");
+    };
     uint64_t currEventId = MAX_U64;
 
     while (1) {
@@ -31,13 +66,22 @@ void RelayServer::runReqMonitor(ThreadPool<MsgReqMonitor>::Thread &thr) {
         for (auto &newMsg : newMsgs) {
             if (auto msg = std::get_if<MsgReqMonitor::NewSub>(&newMsg.msg)) {
                 auto connId = msg->sub.connId;
-                auto it = connIdToAuthedPubkey.find(connId);
-                Bytes32 connAuthedPubkey = it == connIdToAuthedPubkey.end() ? Bytes32() : it->second;
+
+                eraseGrantSub(connId, msg->sub.subId); // a REQ re-using a subId replaces it
+
+                if (msg->sub.usesReadGrant) {
+                    if (!ReadRestrictor::isPrivilegedReader(getReader(connId))) {
+                        monitors.removeSub(connId, msg->sub.subId);
+                        revokeGrant(connId, msg->sub.subId); // revoked between EOSE and here
+                        continue;
+                    }
+                    grantSubs[connId].insert(msg->sub.subId);
+                }
 
                 env.foreach_Event(txn, [&](auto &ev){
                     PackedEventView packed(ev.buf);
                     if (msg->sub.filterGroup.doesMatch(packed)) {
-                        if (ReadRestrictor::shouldSendToSubscriber(packed, connAuthedPubkey)) {
+                        if (mayRead(packed, connId, msg->sub.usesReadGrant)) {
                             sendEvent(connId, msg->sub.subId, getEventJson(txn, decomp, ev.primaryKeyId));
                         }
                     }
@@ -47,15 +91,19 @@ void RelayServer::runReqMonitor(ThreadPool<MsgReqMonitor>::Thread &thr) {
 
                 msg->sub.latestEventId = latestEventId;
 
+                auto subId = msg->sub.subId;
                 if (!monitors.addSub(txn, std::move(msg->sub), latestEventId)) {
+                    eraseGrantSub(connId, subId);
                     sendNoticeError(connId, std::string("too many concurrent REQs"));
                 }
             } else if (auto msg = std::get_if<MsgReqMonitor::SetAuth>(&newMsg.msg)) {
-                connIdToAuthedPubkey[msg->connId] = msg->authed;
+                connIdToReader[msg->connId] = std::move(msg->reader);
             } else if (auto msg = std::get_if<MsgReqMonitor::RemoveSub>(&newMsg.msg)) {
                 monitors.removeSub(msg->connId, msg->subId);
+                eraseGrantSub(msg->connId, msg->subId);
             } else if (auto msg = std::get_if<MsgReqMonitor::CloseConn>(&newMsg.msg)) {
-                connIdToAuthedPubkey.erase(msg->connId);
+                connIdToReader.erase(msg->connId);
+                grantSubs.erase(msg->connId);
                 monitors.closeConn(msg->connId);
             } else if (std::get_if<MsgReqMonitor::DBChange>(&newMsg.msg)) {
                 env.foreach_Event(txn, [&](auto &ev){
@@ -64,9 +112,7 @@ void RelayServer::runReqMonitor(ThreadPool<MsgReqMonitor>::Thread &thr) {
                         if (ReadRestrictor::restrictedKinds().contains(packed.kind())) {
                             RecipientList filteredRecipients;
                             for (const auto &recipient : recipients) {
-                                auto it = connIdToAuthedPubkey.find(recipient.connId);
-                                Bytes32 authedPubkey = it == connIdToAuthedPubkey.end() ? Bytes32() : it->second;
-                                if (ReadRestrictor::shouldSendToSubscriber(packed, authedPubkey)) {
+                                if (mayRead(packed, recipient.connId, usesReadGrant(recipient.connId, recipient.subId))) {
                                     filteredRecipients.emplace_back(recipient);
                                 }
                             }
@@ -81,6 +127,19 @@ void RelayServer::runReqMonitor(ThreadPool<MsgReqMonitor>::Thread &thr) {
                 }, false, currEventId + 1);
 
                 currEventId = latestEventId;
+            } else if (std::get_if<MsgReqMonitor::ReadGrantCheck>(&newMsg.msg)) {
+                // Config reloaded: close subscriptions whose grant was revoked
+                std::vector<uint64_t> connIds;
+                for (auto &[connId, subIds] : grantSubs) {
+                    if (!ReadRestrictor::isPrivilegedReader(getReader(connId))) connIds.push_back(connId);
+                }
+                for (auto connId : connIds) {
+                    for (auto &subId : grantSubs[connId]) {
+                        monitors.removeSub(connId, subId);
+                        revokeGrant(connId, subId);
+                    }
+                    grantSubs.erase(connId);
+                }
             }
         }
     }

@@ -42,7 +42,7 @@ void RelayServer::runIngester(ThreadPool<MsgIngester>::Thread &thr) {
                             if (cfg().relay__logging__dumpInAll) LI << "[" << msg->connId << "] dumpInAuth: " << msg->payload;
 
                             try {
-                                ingesterProcessAuth(rsctx, msg->connId, arr[1]);
+                                ingesterProcessAuth(rsctx, msg->connId, msg->peerAddr.size() ? msg->peerAddr : msg->ipAddr, arr[1]);
                             } catch (std::exception &e) {
                                 PrometheusMetrics::getInstance().authFailureTotal.inc();
                                 sendOKResponse(msg->connId, arr[1].is_object() && arr[1].at("id").is_string() ? arr[1].at("id").get_string() : "?",
@@ -279,7 +279,7 @@ static std::string normalizeRelayUrl(std::string_view url) {
     return result;
 }
 
-void RelayServer::ingesterProcessAuth(RelayServerCtx &rsctx, uint64_t connId, const tao::json::value &eventJson) {
+void RelayServer::ingesterProcessAuth(RelayServerCtx &rsctx, uint64_t connId, const std::string &peerAddr, const tao::json::value &eventJson) {
     if (cfg().relay__auth__serviceUrl.empty()) throw herr("relay needs serviceUrl to be configured before AUTH can work");
 
     std::string packedStr, jsonStr;
@@ -320,8 +320,8 @@ void RelayServer::ingesterProcessAuth(RelayServerCtx &rsctx, uint64_t connId, co
 
     // set the connection as authenticated with this pubkey
     as.markAuthed(packed.pubkey());
-    tpReqWorker.dispatch(connId, MsgReqWorker{MsgReqWorker::SetAuth{connId, packed.pubkey()}});
-    tpReqMonitor.dispatch(connId, MsgReqMonitor{MsgReqMonitor::SetAuth{connId, packed.pubkey()}});
+    tpReqWorker.dispatch(connId, MsgReqWorker{MsgReqWorker::SetAuth{connId, ReaderAuth{packed.pubkey(), peerAddr}}});
+    tpReqMonitor.dispatch(connId, MsgReqMonitor{MsgReqMonitor::SetAuth{connId, ReaderAuth{packed.pubkey(), peerAddr}}});
     PrometheusMetrics::getInstance().authSuccessTotal.inc();
     PrometheusMetrics::getInstance().authenticatedConnections.inc();
 

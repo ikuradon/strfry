@@ -92,6 +92,9 @@ void RelayServer::run() {
         try {
             loadConfig(configFile);
             checkConfig();
+            // close subscriptions relying on a privileged-reader grant the new config revoked
+            tpReqWorker.dispatchToAll([]{ return MsgReqWorker{MsgReqWorker::ReadGrantCheck{}}; });
+            tpReqMonitor.dispatchToAll([]{ return MsgReqMonitor{MsgReqMonitor::ReadGrantCheck{}}; });
         } catch (std::exception &e) {
             LE << "Error parsing config file, continuing with previous config: " << e.what();
         }

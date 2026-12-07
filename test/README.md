@@ -10,6 +10,10 @@ Tests should be run from the *root* of the project.
 
     node test/readRestrictTest.js
 
+## Privileged reader tests (relay.auth.privilegedReaders, NIP-11 push_gateway):
+
+    node test/tests/privilegedReadTest.js
+
 ## Fuzz tests
 
 Note that these tests need a well populated DB. For best coverage, use the [wellordered 500k](https://wiki.wellorder.net/wiki/nostr-datasets/) data-set:

@@ -27,6 +27,12 @@ config:
   - name: relay__auth__restrictReadToInvolvedPubkey
     desc: "When a filter matches restrictedReadKinds, also require the authenticated pubkey to appear in its 'authors' or '#p' set."
     default: true
+  - name: relay__auth__privilegedReaders
+    desc: "Comma/space separated hex pubkeys that, after NIP-42 AUTH from a privilegedReaderSources address, may REQ restrictedReadKinds of any recipient (not COUNT/negentropy). Every such REQ is logged (event=privileged_read). Removing a key closes its open grant REQs. Empty disables the feature."
+    default: ""
+  - name: relay__auth__privilegedReaderSources
+    desc: "Comma/space separated CIDRs (eg 192.0.2.10/32) privilegedReaders must connect from, matched against the TCP peer address only (never realIpHeader). Must not cover a reverse proxy, or every client it forwards would qualify. Empty means never."
+    default: ""
 
   - name: relay__info__name
     desc: "NIP-11: Name of this server. Short/descriptive (< 30 characters)"
@@ -57,6 +63,9 @@ config:
     default: ""
   - name: relay__info__nips
     desc: "List of supported lists as JSON array, or empty string to use default. Example: \"[1,2]\""
+    default: ""
+  - name: relay__info__pushGateway
+    desc: "NIP-11: URL of the push gateway attached to this relay, published as 'push_gateway' (empty: omitted)"
     default: ""
 
   - name: relay__maxWebsocketPayloadSize

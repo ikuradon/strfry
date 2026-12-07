@@ -60,6 +60,7 @@ struct Subscription : NonCopyable {
     // State
 
     uint64_t latestEventId = MAX_U64;
+    bool usesReadGrant = false; // relies on relay.auth.privilegedReaders (see ReadRestrictor)
 };
 
 

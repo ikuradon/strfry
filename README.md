@@ -117,6 +117,7 @@ However, in addition to `db` these are commonly used config parameters:
 * `relay.port`: By default this is `7777`, but you may want to listen on a different port.
 * `relay.auth.serviceUrl`: This is the external address of your relay to the outside world. It must be set for NIP-42 AUTH to work, typically something like `wss://my-relay.com`.
 * `relay.info.name`, `relay.info.description`, etc: These are shown in the NIP-11 output and the HTML landing page served by strfry. They provide users extra information about who runs this relay, and its policies.
+* `relay.auth.privilegedReaders`, `relay.auth.privilegedReaderSources`, `relay.info.pushGateway`: An opt-in read grant for a push gateway attached to the relay. See [docs/privileged-readers.md](docs/privileged-readers.md).
 
 ### Selecting and Deleting Events
 

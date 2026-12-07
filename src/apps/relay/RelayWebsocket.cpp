@@ -29,6 +29,7 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
         uint64_t connId;
         uint64_t connectedTimestamp;
         std::string ipAddr;
+        std::string peerAddr; // TCP peer, only set when it differs from ipAddr (realIpHeader)
         struct Stats {
             uint64_t bytesUp = 0;
             uint64_t bytesUpCompressed = 0;
@@ -141,6 +142,7 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
             if (cfg().relay__info__self.size()) nip11["self"] = maybeNpub(cfg().relay__info__self);
             if (cfg().relay__info__privacy.size()) nip11["privacy_policy"] = cfg().relay__info__privacy;
             if (cfg().relay__info__terms.size()) nip11["terms_of_service"] = cfg().relay__info__terms;
+            if (cfg().relay__info__pushGateway.size()) nip11["push_gateway"] = cfg().relay__info__pushGateway;
 
             rendered = preGenerateHttpResponse("application/json", tao::json::to_string(nip11));
             ver = cfg().version();
@@ -297,7 +299,9 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
             if (c->ipAddr.size() == 0) LW << "Couldn't parse IP from header " << cfg().relay__realIpHeader << ": " << header;
         }
 
-        if (c->ipAddr.size() == 0) c->ipAddr = ws->getAddressBytes();
+        auto peerAddr = ws->getAddressBytes();
+        if (c->ipAddr.size() == 0) c->ipAddr = peerAddr;
+        else if (c->ipAddr != peerAddr) c->peerAddr = std::move(peerAddr);
 
         ws->setUserData((void*)c);
         connIdToConnection.emplace(connId, c);
@@ -357,7 +361,7 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
         c.stats.bytesDown += length;
         c.stats.bytesDownCompressed += compressedSize;
 
-        tpIngester.dispatch(c.connId, MsgIngester{MsgIngester::ClientMessage{c.connId, c.ipAddr, std::string(message, length)}});
+        tpIngester.dispatch(c.connId, MsgIngester{MsgIngester::ClientMessage{c.connId, c.ipAddr, c.peerAddr, std::string(message, length)}});
     });
 
 

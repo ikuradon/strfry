@@ -25,6 +25,12 @@ node "./test/tests/readRestrictTest.js" \
   && pass "./test/tests/readRestrictTest.js" \
   || fail "./test/tests/readRestrictTest.js failed"
 
+info "running privileged reader tests..."
+
+node "./test/tests/privilegedReadTest.js" \
+  && pass "./test/tests/privilegedReadTest.js" \
+  || fail "./test/tests/privilegedReadTest.js failed"
+
 info "Seeding events..."
 
 perl "./test/utils/generate-seed-data.pl" -o - | ./strfry --config ./test/cfgs/test.conf import --no-verify
