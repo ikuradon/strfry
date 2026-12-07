@@ -95,7 +95,10 @@ Hidden events are skipped however many there are: there is no count-based
 cut-off, since where a scan stops would itself be observable. A filter whose
 range is mostly hidden events therefore costs scan time, like any other filter
 the indexes can't fully answer (strfry checks such candidates one by one);
-the scan is time-sliced as usual, so it doesn't block other queries.
+the scan is time-sliced as usual, so it doesn't block other queries. As a
+result, how long a `REQ` takes can reflect how many hidden events lie in the
+scanned range, at roughly the same granularity as other post-filtered scans
+in upstream strfry.
 
 Live events after `EOSE` have no `limit`, so they aren't affected.
 
