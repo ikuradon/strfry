@@ -1,4 +1,4 @@
-// COUNT must not disclose restricted kinds (relay.auth.restrictedReadKinds)
+// COUNT and negentropy must not disclose restricted kinds (relay.auth.restrictedReadKinds)
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
@@ -154,7 +154,7 @@ async function main() {
     await waitForRelay(wsUrl);
     // independent checks: run all, report every failure
     const failures = [];
-    for (const t of [testCountExcludesRestricted]) {
+    for (const t of [testCountExcludesRestricted, testNegentropyProtocolErrorKeepsRelayUp, testNegentropyTreeExcludesRestricted]) {
       try {
         await t();
       } catch (e) {

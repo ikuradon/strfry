@@ -57,7 +57,8 @@ for other users, or no `authors`/`#p` at all). Everything else is unchanged:
 
 * Without AUTH, or from any other address, the key gets the ordinary behaviour.
 * `COUNT` and negentropy (`NEG-OPEN`) are not covered: they keep the
-  ordinary rules.
+  ordinary rules (for both, restricted events are only counted or listed for
+  a client that may read them).
 * Writes are not affected.
 
 ### Source address

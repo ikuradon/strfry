@@ -384,6 +384,8 @@ Note that the tree starts empty. To populate it, use the `negentropy build` comm
 
 Now negentropy queries for kind 0 (optionally including `since`/`until`) can be performed efficiently and statelessly.
 
+A tree isn't filtered per event, so the relay only uses one for a query whose filter can't match any of `relay.auth.restrictedReadKinds` (eg `{"kinds":[0]}`). Other queries, including `{}`, are computed in memory, with restricted events left out for clients that may not read them.
+
 
 
 ### Compression Dictionaries
