@@ -21,8 +21,10 @@ struct ReadRestrictor {
 
     // The read policy, built from the config the relay started with. Its
     // fields are noReload: a changed config file only takes effect on restart.
+    // Intentionally never freed (like old configs): threads that are never
+    // joined may still use it while static destructors run at exit.
     static const ReadPolicy &policy() {
-        static const std::shared_ptr<const ReadPolicy> p = buildPolicy(cfg());
+        static const ReadPolicy *p = new ReadPolicy(*buildPolicy(cfg()));
         return *p;
     }
 
