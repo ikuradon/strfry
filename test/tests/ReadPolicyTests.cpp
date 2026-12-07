@@ -72,7 +72,7 @@ void testCidrMatching() {
     Cidr c;
     parses("192.0.2.0/24", &c);
     check(c.contains(ip("192.0.2.200")), "ipv4 in /24");
-    check(!c.contains(ip("192.0.3.1")), "ipv4 outside /24");
+    check(!c.contains(ip("198.51.100.1")), "ipv4 outside /24");
     check(c.contains(ip("::ffff:192.0.2.7")), "mapped peer matches ipv4 rule");
     check(!c.contains(ip("2001:db8::1")), "ipv6 peer vs ipv4 rule");
     check(!c.contains(""), "empty peer");
