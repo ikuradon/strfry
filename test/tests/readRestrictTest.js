@@ -38,7 +38,7 @@ async function testRestrictedReqAndCountRequireAuth({ wsUrl, client }) {
     (m) => m[0] === "CLOSED" && m[1] === "restricted-req",
   );
   expect(
-    String(closedReq[2]).includes("auth-required"),
+    String(closedReq[2]).startsWith("auth-required:"),
     "REQ must be closed with auth-required",
   );
 
@@ -48,7 +48,7 @@ async function testRestrictedReqAndCountRequireAuth({ wsUrl, client }) {
     (m) => m[0] === "CLOSED" && m[1] === "restricted-count",
   );
   expect(
-    String(closedCount[2]).includes("auth-required"),
+    String(closedCount[2]).startsWith("auth-required:"),
     "COUNT must be closed with auth-required",
   );
   pass("testRestrictedReqAndCountRequireAuth");

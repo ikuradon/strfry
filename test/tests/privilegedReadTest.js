@@ -187,7 +187,7 @@ async function testAuthRequired() {
   const c = await connect();
   const r = await reqEvents(c, "no-auth", dmFilter);
   expect(
-    r.closed && String(r.closed[2]).includes("auth-required"),
+    r.closed && String(r.closed[2]).startsWith("auth-required:"),
     "privileged key still needs AUTH",
   );
   await c.close();

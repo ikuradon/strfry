@@ -247,13 +247,13 @@ void RelayServer::ingesterProcessReq(lmdb::txn &txn, RelayServerCtx &rsctx, uint
             rsctx.connIdToAuthSession.emplace(connId, challenge);
             LI << "[" << connId << "] Requesting initial AUTH";
             sendAuthChallenge(connId, challenge);
-            sendClosedError(connId, outSubIdStr, "auth-required: requested filter requires authentication");
+            sendClosed(connId, outSubIdStr, "auth-required: requested filter requires authentication");
         } else if (countOnly && isAuthed) {
             sendClosedError(connId, outSubIdStr, "count-failed: can only count events you are involved in");
         } else {
             auto challenge = it->second.challengeSv();
             sendAuthChallenge(connId, challenge);
-            sendClosedError(connId, outSubIdStr, "auth-required: requested filter requires authentication");
+            sendClosed(connId, outSubIdStr, "auth-required: requested filter requires authentication");
         }
         return;
     }
