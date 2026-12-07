@@ -42,6 +42,17 @@ void RelayServer::runReqWorker(ThreadPool<MsgReqWorker>::Thread &thr) {
         if (f1->second.empty()) privilegedReads.erase(f1);
     };
 
+    // A restricted event the reader may not see must not take a slot of the
+    // filter's limit: the missing results would disclose it
+    if (!ReadRestrictor::policy().restrictedKinds.empty()) {
+        queries.isVisible = [&](lmdb::txn &txn, const Subscription &sub, uint64_t levId){
+            if (sub.countOnly) return true; // can't match restricted kinds (the ingester rejects those)
+            auto view = env.lookup_Event(txn, levId);
+            if (!view) return true; // deleted: dropped later, as before
+            return ReadRestrictor::policy().decide(PackedEventView(view->buf), getReader(sub.connId), sub.usesReadGrant).allowed;
+        };
+    }
+
     queries.onEvent = [&](lmdb::txn &txn, const auto &sub, uint64_t levId, std::string_view eventPayload){
         if (sub.countOnly) return; // the ingester rejects COUNTs that could match restricted kinds
 

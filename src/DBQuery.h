@@ -288,6 +288,7 @@ struct DBQuery : NonCopyable {
     bool dead = false; // external flag
     flat_hash_set<uint64_t> sentEventsFull;
     flat_hash_set<uint64_t> sentEventsCurr;
+    uint64_t hiddenEventsCurr = 0;
     uint64_t lastWorkChecked = 0;
 
     uint64_t currScanTime = 0;
@@ -298,8 +299,16 @@ struct DBQuery : NonCopyable {
     DBQuery(Subscription &sub) : sub(std::move(sub)) {}
     DBQuery(const tao::json::value &filter, uint64_t maxLimit = MAX_U64) : sub(Subscription(1, ".", NostrFilterGroup(filter, maxLimit))) {}
 
+    // Events isVisible rejects are not sent and take no slot of the filter's
+    // limit. At most maxHidden of them are skipped per filter: after that the
+    // filter ends, as if no more events matched.
+    struct Visibility {
+        std::function<bool(const Subscription &, uint64_t levId)> isVisible;
+        uint64_t maxHidden;
+    };
+
     // If scan is complete, returns true
-    bool process(lmdb::txn &txn, const std::function<void(const Subscription &, uint64_t)> &cb, uint64_t timeBudgetMicroseconds = MAX_U64, bool logMetrics = false) {
+    bool process(lmdb::txn &txn, const std::function<void(const Subscription &, uint64_t)> &cb, uint64_t timeBudgetMicroseconds = MAX_U64, bool logMetrics = false, const Visibility *visibility = nullptr) {
         while (filterGroupIndex < sub.filterGroup.size()) {
             const auto &f = sub.filterGroup.filters[filterGroupIndex];
 
@@ -314,6 +323,10 @@ struct DBQuery : NonCopyable {
                 if (levId > sub.latestEventId) return false;
 
                 if (sentEventsFull.find(levId) == sentEventsFull.end()) {
+                    if (visibility && !visibility->isVisible(sub, levId)) {
+                        hiddenEventsCurr++;
+                        return hiddenEventsCurr >= visibility->maxHidden;
+                    }
                     sentEventsFull.insert(levId);
                     cb(sub, levId);
                 }
@@ -345,6 +358,7 @@ struct DBQuery : NonCopyable {
                    << " time=" << currScanTime << "us"
                    << " saveRestores=" << currScanSaveRestores
                    << " recsFound=" << sentEventsCurr.size()
+                   << " recsHidden=" << hiddenEventsCurr
                    << " work=" << scanner->approxWork;
                 ;
             }
@@ -352,6 +366,7 @@ struct DBQuery : NonCopyable {
             scanner.reset();
             filterGroupIndex++;
             sentEventsCurr.clear();
+            hiddenEventsCurr = 0;
 
             currScanTime = 0;
             currScanSaveRestores = 0;

@@ -81,6 +81,23 @@ for other users, or no `authors`/`#p` at all). Everything else is unchanged:
   `AUTH` either, so it could not serve restricted kinds to anybody.
 * Writes are not affected.
 
+### `REQ` and `limit`
+
+For every reader (not only privileged ones), a restricted event the reader
+may not see is skipped before the filter's `limit` is counted: it takes no
+slot, so the stored results of `{"authors":[A],"limit":1}` are A's newest
+event *that reader may see*, and the number of results doesn't reveal hidden
+events.
+
+To keep queries bounded, at most `relay.maxFilterLimit` (default 500) hidden
+events are skipped per filter; after that the filter ends as if nothing more
+matched (other filters of the `REQ` still run). So the scan work per filter
+is at most its `limit` plus `relay.maxFilterLimit` events, and the queries
+stay time-sliced as before. The only signal left is that a filter can
+return fewer results than exist when more than `relay.maxFilterLimit`
+hidden events sort before them; a narrower filter (eg with `kinds`) finds
+them. Live events after `EOSE` have no `limit`, so they aren't affected.
+
 ### Source address
 
 Only the socket's TCP peer address is checked. `relay.realIpHeader`

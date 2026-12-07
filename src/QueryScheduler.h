@@ -8,6 +8,10 @@ struct QueryScheduler : NonCopyable {
     std::function<void(lmdb::txn &txn, const Subscription &sub, const std::vector<uint64_t> &levIds)> onEventBatch;
     std::function<void(lmdb::txn &txn, Subscription &sub, uint64_t total)> onComplete;
 
+    // Optional: events it rejects are skipped before limit accounting (see DBQuery::Visibility),
+    // at most relay.maxFilterLimit of them per filter
+    std::function<bool(lmdb::txn &txn, const Subscription &sub, uint64_t levId)> isVisible;
+
     // If false, then levIds returned to above callbacks can be stale (because they were deleted)
     // If false, then onEvent's eventPayload will always be ""
     bool ensureExists = true;
@@ -80,6 +84,11 @@ struct QueryScheduler : NonCopyable {
 
         auto eventPayloadCursor = lmdb::cursor::open(txn, env.dbi_EventPayload);
 
+        std::optional<DBQuery::Visibility> visibility;
+        if (isVisible) {
+            visibility = DBQuery::Visibility{ [&](const Subscription &sub, uint64_t levId){ return isVisible(txn, sub, levId); }, cfg().relay__maxFilterLimit };
+        }
+
         bool complete = q->process(txn, [&](const auto &sub, uint64_t levId){
             std::string_view eventPayload;
 
@@ -90,7 +99,7 @@ struct QueryScheduler : NonCopyable {
 
             if (onEvent) onEvent(txn, sub, levId, eventPayload);
             if (onEventBatch) levIdBatch.push_back(levId);
-        }, cfg().relay__queryTimesliceBudgetMicroseconds, cfg().relay__logging__dbScanPerf);
+        }, cfg().relay__queryTimesliceBudgetMicroseconds, cfg().relay__logging__dbScanPerf, visibility ? &*visibility : nullptr);
 
         if (onEventBatch) {
             onEventBatch(txn, q->sub, levIdBatch);

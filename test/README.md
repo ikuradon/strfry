@@ -22,6 +22,10 @@ Unit tests of the read policy (CIDR parsing, privileged-reader matching):
 
     node test/tests/restrictedCountNegTest.js
 
+## Restricted REQ limit tests (hidden events don't take limit slots):
+
+    node test/tests/restrictedLimitTest.js
+
 ## Fuzz tests
 
 Note that these tests need a well populated DB. For best coverage, use the [wellordered 500k](https://wiki.wellorder.net/wiki/nostr-datasets/) data-set:

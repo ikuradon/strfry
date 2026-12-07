@@ -37,6 +37,12 @@ node "./test/tests/restrictedCountNegTest.js" \
   && pass "./test/tests/restrictedCountNegTest.js" \
   || fail "./test/tests/restrictedCountNegTest.js failed"
 
+info "running restricted REQ limit tests..."
+
+node "./test/tests/restrictedLimitTest.js" \
+  && pass "./test/tests/restrictedLimitTest.js" \
+  || fail "./test/tests/restrictedLimitTest.js failed"
+
 info "Seeding events..."
 
 perl "./test/utils/generate-seed-data.pl" -o - | ./strfry --config ./test/cfgs/test.conf import --no-verify
