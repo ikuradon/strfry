@@ -91,14 +91,13 @@ slot, so the stored results of `{"authors":[A],"limit":1}` are A's newest
 event *that reader may see*, and the number of results doesn't reveal hidden
 events.
 
-To keep queries bounded, at most `relay.maxFilterLimit` (default 500) hidden
-events are skipped per filter; after that the filter ends as if nothing more
-matched (other filters of the `REQ` still run). So the scan work per filter
-is at most its `limit` plus `relay.maxFilterLimit` events, and the queries
-stay time-sliced as before. The only signal left is that a filter can
-return fewer results than exist when more than `relay.maxFilterLimit`
-hidden events sort before them; a narrower filter (eg with `kinds`) finds
-them. Live events after `EOSE` have no `limit`, so they aren't affected.
+Hidden events are skipped however many there are: there is no count-based
+cut-off, since where a scan stops would itself be observable. A filter whose
+range is mostly hidden events therefore costs scan time, like any other filter
+the indexes can't fully answer (strfry checks such candidates one by one);
+the scan is time-sliced as usual, so it doesn't block other queries.
+
+Live events after `EOSE` have no `limit`, so they aren't affected.
 
 ### Source address
 

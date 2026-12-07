@@ -16,7 +16,7 @@ const dbDir = path.join(workDir, "limit-db");
 const cfgPath = path.join(workDir, "limit.conf");
 const port = 40561;
 const wsUrl = `ws://127.0.0.1:${port}`;
-const MAX_FILTER_LIMIT = 5; // also the bound on skipped hidden events per filter
+const MAX_FILTER_LIMIT = 5; // hidden events beyond this must still be skipped
 
 const pass = (msg) => console.log(`Pass: ${msg}`);
 function expect(cond, msg) {
@@ -26,8 +26,8 @@ function expect(cond, msg) {
 const bob = getPublicKey(generateSecretKey());
 
 const A = 0; // newest event is a DM, one older public event
-const C = 1; // public event behind more hidden DMs than the bound
-const D = 2; // public event behind fewer hidden DMs than the bound
+const C = 1; // public event behind more hidden DMs than maxFilterLimit
+const D = 2; // public event behind a few hidden gift wraps; also the marker author
 let aDm; // A's DM
 
 async function connect() {
@@ -77,16 +77,36 @@ async function testInvolvedReaderStillSeesRestricted() {
   pass("testInvolvedReaderStillSeesRestricted");
 }
 
-async function testSkippingIsBounded() {
+async function testManyHiddenEventsAreSkipped() {
   const c = await connect();
-  // more hidden matches than the bound: the filter gives up (no unbounded scan)
   const evs = await req(c, "c1", { authors: [ids[C].pub], limit: 1 });
-  expect(evs.length === 0, "the scan stops after maxFilterLimit hidden events");
-  // a narrower filter still finds it
-  const evs2 = await req(c, "c2", { authors: [ids[C].pub], kinds: [1], limit: 1 });
-  expect(evs2.length === 1 && evs2[0].content === "c-public", "kinds-scoped filter finds the public event");
+  expect(evs.length === 1 && evs[0].content === "c-public", "skipping doesn't stop after maxFilterLimit hidden events");
   await c.close();
-  pass("testSkippingIsBounded");
+  pass("testManyHiddenEventsAreSkipped");
+}
+
+// The review probe for a count-based skip cap: a public marker tagging the
+// victim, then bisecting `until` must not reveal when the hidden DMs are
+const T0 = 1_600_000_000;
+const victim = getPublicKey(generateSecretKey());
+const SECRET_DM_TIMES = [10, 20, 30, 40, 50, 60, 70, 80, 90]; // more than maxFilterLimit
+const MARKER_TIMES = [0, 15, 25];
+
+async function testNoUntilBisectionOracle() {
+  const c = await connect();
+  let n = 0;
+  for (const m of MARKER_TIMES) {
+    for (let u = m; u <= 100; u++) {
+      const evs = await req(c, `o${n++}`, { "#p": [victim], since: T0 + m, until: T0 + u, limit: 1 });
+      const expected = Math.max(...MARKER_TIMES.filter((t) => t >= m && t <= u));
+      expect(
+        evs.length === 1 && evs[0].created_at === T0 + expected,
+        `marker +${m}, until +${u}: expected the marker at +${expected}, got ${JSON.stringify(evs.map((e) => e.created_at - T0))}`,
+      );
+    }
+  }
+  await c.close();
+  pass("testNoUntilBisectionOracle");
 }
 
 async function main() {
@@ -101,6 +121,9 @@ async function main() {
   addEvent(cfgPath, { kind: 1, from: C, content: "c-public" });
   for (let i = 0; i < MAX_FILTER_LIMIT + 3; i++) addEvent(cfgPath, { kind: 4, from: C, tags: [["p", bob]], content: `c-dm-${i}` });
 
+  for (const d of SECRET_DM_TIMES) addEvent(cfgPath, { kind: 4, from: A, tags: [["p", victim]], content: "secret", created_at: T0 + d });
+  for (const m of MARKER_TIMES) addEvent(cfgPath, { kind: 1, from: D, tags: [["p", victim]], content: "marker", created_at: T0 + m });
+
   addEvent(cfgPath, { kind: 1, from: D, content: "d-public" });
   for (let i = 0; i < MAX_FILTER_LIMIT - 2; i++) addEvent(cfgPath, { kind: 1059, from: D, tags: [["p", bob]], content: `d-wrap-${i}` });
 
@@ -112,7 +135,7 @@ async function main() {
   try {
     await waitForRelay(wsUrl);
     const failures = [];
-    for (const t of [testHiddenEventsDontTakeLimitSlots, testInvolvedReaderStillSeesRestricted, testSkippingIsBounded]) {
+    for (const t of [testHiddenEventsDontTakeLimitSlots, testInvolvedReaderStillSeesRestricted, testManyHiddenEventsAreSkipped, testNoUntilBisectionOracle]) {
       try {
         await t();
       } catch (e) {

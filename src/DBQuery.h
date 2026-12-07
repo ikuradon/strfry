@@ -300,12 +300,9 @@ struct DBQuery : NonCopyable {
     DBQuery(const tao::json::value &filter, uint64_t maxLimit = MAX_U64) : sub(Subscription(1, ".", NostrFilterGroup(filter, maxLimit))) {}
 
     // Events isVisible rejects are not sent and take no slot of the filter's
-    // limit. At most maxHidden of them are skipped per filter: after that the
-    // filter ends, as if no more events matched.
-    struct Visibility {
-        std::function<bool(const Subscription &, uint64_t levId)> isVisible;
-        uint64_t maxHidden;
-    };
+    // limit. They are skipped like events a non-index-only scan rejects: no
+    // count-based early end (that would be observable), only the time slicing.
+    using Visibility = std::function<bool(const Subscription &, uint64_t levId)>;
 
     // If scan is complete, returns true
     bool process(lmdb::txn &txn, const std::function<void(const Subscription &, uint64_t)> &cb, uint64_t timeBudgetMicroseconds = MAX_U64, bool logMetrics = false, const Visibility *visibility = nullptr) {
@@ -323,9 +320,9 @@ struct DBQuery : NonCopyable {
                 if (levId > sub.latestEventId) return false;
 
                 if (sentEventsFull.find(levId) == sentEventsFull.end()) {
-                    if (visibility && !visibility->isVisible(sub, levId)) {
+                    if (visibility && !(*visibility)(sub, levId)) {
                         hiddenEventsCurr++;
-                        return hiddenEventsCurr >= visibility->maxHidden;
+                        return false;
                     }
                     sentEventsFull.insert(levId);
                     cb(sub, levId);
