@@ -120,14 +120,13 @@ void RelayServer::runWriter(ThreadPool<MsgWriter>::Thread &thr) {
 
                 if (newEvents.empty()) batchStartUs = hoytech::curr_time_us();
 
-                auto res = writePolicyPlugin.acceptEvent(plugin, plugin.empty() ? tao::json::empty_object : tao::json::from_string(msg->jsonStr), sourceType, msg->ipAddr, msg->authed, okMsg);
+                // jsonStr is normalised JSON (parseAndVerifyEvent), passed to the plugin as is
+                auto eventIdHex = to_hex(PackedEventView(msg->packedStr).id());
+                auto res = writePolicyPlugin.acceptEvent(plugin, msg->jsonStr, eventIdHex, sourceType, msg->ipAddr, msg->authed, okMsg);
 
                 if (res == PluginEventSifterResult::Accept) {
                     newEvents.emplace_back(std::move(msg->packedStr), std::move(msg->jsonStr), msg);
                 } else {
-                    PackedEventView packed(msg->packedStr);
-                    auto eventIdHex = to_hex(packed.id());
-
                     if (okMsg.size()) LI << "[" << msg->connId << "] write policy blocked event " << eventIdHex << ": " << okMsg;
 
                     sendOKResponse(msg->connId, eventIdHex, res == PluginEventSifterResult::ShadowReject, okMsg);

@@ -21,6 +21,7 @@
 #include "golpe.h"
 
 #include "events.h"
+#include "PluginRequest.h"
 
 #if defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__) || defined(__DragonFly__)
 extern char **environ;
@@ -70,6 +71,36 @@ struct PluginEventSifter {
             return PluginEventSifterResult::Accept;
         }
 
+        return runRequest(pluginCmd, okMsg, [&]{
+            return pluginRequestFromValue(evJson, ::time(nullptr), eventSourceTypeToStr(sourceType), renderSourceInfo(sourceType, sourceInfo), authed.isNull() ? "" : to_hex(authed.sv()));
+        }, [&]{
+            return evJson.at("id").get_string();
+        });
+    }
+
+    // Same as above, for an event that is already normalised JSON (see PluginRequest.h),
+    // which is then not parsed again
+    PluginEventSifterResult acceptEvent(const std::string &pluginCmd, std::string_view evJsonStr, std::string_view idHex, EventSourceType sourceType, std::string_view sourceInfo, const Bytes32 &authed, std::string &okMsg) {
+        if (pluginCmd.size() == 0) {
+            running.reset();
+            return PluginEventSifterResult::Accept;
+        }
+
+        return runRequest(pluginCmd, okMsg, [&]{
+            return pluginRequestFromJsonStr(evJsonStr, ::time(nullptr), eventSourceTypeToStr(sourceType), renderSourceInfo(sourceType, sourceInfo), authed.isNull() ? "" : to_hex(authed.sv()));
+        }, [&]{
+            return std::string(idHex);
+        });
+    }
+
+  private:
+    static std::string renderSourceInfo(EventSourceType sourceType, std::string_view sourceInfo) {
+        return sourceType == EventSourceType::IP4 || sourceType == EventSourceType::IP6 ? renderIP(sourceInfo) : std::string(sourceInfo);
+    }
+
+    // buildRequest() and expectedId() run inside the error handling, as before
+    template <typename BuildRequest, typename ExpectedId>
+    PluginEventSifterResult runRequest(const std::string &pluginCmd, std::string &okMsg, BuildRequest &&buildRequest, ExpectedId &&expectedId) {
         try {
             if (running) {
                 if (pluginCmd != running->currPluginCmd) {
@@ -87,17 +118,7 @@ struct PluginEventSifter {
                 setupPlugin(pluginCmd);
             }
 
-            auto request = tao::json::value({
-                { "type", "new" },
-                { "event", evJson },
-                { "receivedAt", ::time(nullptr) },
-                { "sourceType", eventSourceTypeToStr(sourceType) },
-                { "sourceInfo", sourceType == EventSourceType::IP4 || sourceType == EventSourceType::IP6 ? renderIP(sourceInfo) : sourceInfo },
-            });
-
-            if (!authed.isNull()) request["authed"] = to_hex(authed.sv());
-
-            std::string output = tao::json::to_string(request);
+            std::string output = buildRequest();
             output += "\n";
 
             try {
@@ -124,7 +145,7 @@ struct PluginEventSifter {
                     continue;
                 }
 
-                if (response.at("id").get_string() != request.at("event").at("id").get_string()) throw herr("id mismatch");
+                if (response.at("id").get_string() != expectedId()) throw herr("id mismatch");
 
                 break;
             }
@@ -144,7 +165,7 @@ struct PluginEventSifter {
         }
     }
 
-
+  public:
     struct Pipe : NonCopyable {
         int fds[2] = { -1, -1 };
 

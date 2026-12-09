@@ -44,6 +44,13 @@ test-shareddeflate: build/shareddeflate_tests
 build/shareddeflate_tests: test/tests/SharedDeflateTests.cpp src/apps/relay/SharedDeflate.h
 	$(CXX) $(CXXFLAGS) -Isrc $< -o $@ -lz
 
+.PHONY: test-pluginrequest
+test-pluginrequest: build/pluginrequest_tests
+	build/pluginrequest_tests
+
+build/pluginrequest_tests: test/tests/PluginRequestTests.cpp src/PluginRequest.h
+	$(CXX) $(CXXFLAGS) $(INCS) $< -o $@
+
 .PHONY: test-readpolicy
 test-readpolicy: build/readpolicy_tests
 	build/readpolicy_tests
