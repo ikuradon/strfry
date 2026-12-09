@@ -5,6 +5,7 @@
 #include "Favicon.h"
 #include "Bech32Utils.h"
 #include "PrometheusMetrics.h"
+#include "SharedDeflate.h"
 
 
 
@@ -44,6 +45,9 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
         // Set when the slow-client cap has scheduled this connection for
         // termination (see deferredTerminate below). No more sends are queued.
         bool terminating = false;
+        // permessage-deflate negotiated without a server sliding window: new events
+        // can be sent from one shared compressed copy (see SharedDeflate.h)
+        bool sharedDeflate = false;
 
         Connection(uWS::WebSocket<uWS::SERVER> *p, uint64_t connId_)
             : websocket(p), connId(connId_), connectedTimestamp(hoytech::curr_time_us()) { }
@@ -99,6 +103,10 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
     };
     std::deque<PendingFanout> pendingFanout;
     uint64_t pendingFanoutRecipients = 0;
+
+    SharedDeflate sharedDeflate;
+    std::string sharedDeflateBody; // the compressed event (and closing bracket) for sharedDeflate connections
+    std::string sharedDeflateFrame;
 
 
     auto supportedNips = [](const ConfigValues &c){
@@ -322,6 +330,7 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
 
         bool compEnabled, compSlidingWindow;
         ws->getCompressionState(compEnabled, compSlidingWindow);
+        c->sharedDeflate = compEnabled && !compSlidingWindow;
         LI << "[" << connId << "] Connect from " << renderIP(c->ipAddr)
            << " compression=" << (compEnabled ? 'Y' : 'N')
            << " sliding=" << (compSlidingWindow ? 'Y' : 'N')
@@ -399,6 +408,8 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
         // uS::Timer*. Once onDisconnection has run, the socket is either
         // closed (callbacks get ws == nullptr) or shutting down, so
         // gating on both means we only touch live Connections.
+        //
+        // sendPrepared() calls it the same way, with its callbackData as data.
         static constexpr auto sendCompleted = [](uWS::WebSocket<uWS::SERVER> *ws, void *data, bool /*cancelled*/, void * /*reserved*/){
             if (!ws) return;
             if (ws->isShuttingDown()) return;
@@ -475,6 +486,7 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
                 auto &pf = pendingFanout.front();
                 auto &batch = pf.batch;
                 const auto &evJson = batch.evJson;
+                bool bodyCompressed = false, bodyCompressFailed = false;
 
                 // tempBuf holds the message with room for the longest subId in front
                 tempBuf.reserve(13 + MAX_SUBID_SIZE + evJson.size());
@@ -502,6 +514,32 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
                     numSent++;
                     auto subIdSv = item.subId.sv();
                     size_t payloadSize = 13 + subIdSv.size() + evJson.size();
+
+                    if (c.sharedDeflate && !bodyCompressFailed) {
+                        if (!bodyCompressed) {
+                            bodyCompressed = true;
+                            std::string_view body(tempBuf.data() + 10 + MAX_SUBID_SIZE + 2, evJson.size() + 1); // event + "]"
+                            bodyCompressFailed = !sharedDeflate.compress(body, sharedDeflateBody);
+                        }
+
+                        if (!bodyCompressFailed) {
+                            std::string_view prefix(tempBuf.data() + MAX_SUBID_SIZE - subIdSv.size(), 12 + subIdSv.size());
+                            memcpy((char*)prefix.data(), "[\"EVENT\",\"", 10);
+                            memcpy((char*)prefix.data() + 10, subIdSv.data(), subIdSv.size());
+
+                            sharedDeflateFrame.clear();
+                            SharedDeflate::appendStoredBlock(sharedDeflateFrame, prefix);
+                            sharedDeflateFrame += sharedDeflateBody;
+
+                            sendTracked(c, payloadSize, [&](void *cbData){
+                                auto *prepared = uWS::WebSocket<uWS::SERVER>::prepareMessage(sharedDeflateFrame.data(), sharedDeflateFrame.size(), uWS::OpCode::TEXT, true, sendCompleted);
+                                c.websocket->sendPrepared(prepared, cbData);
+                                uWS::WebSocket<uWS::SERVER>::finalizeMessage(prepared);
+                                return sharedDeflateFrame.size();
+                            });
+                            continue;
+                        }
+                    }
 
                     auto *p = tempBuf.data() + MAX_SUBID_SIZE - subIdSv.size();
                     memcpy(p, "[\"EVENT\",\"", 10);
