@@ -26,6 +26,14 @@ Unit tests of the read policy (CIDR parsing, privileged-reader matching):
 
     node test/tests/restrictedLimitTest.js
 
+## Fan-out chunking tests (writer batch cap, fan-out timeslices, shared compression):
+
+    node test/tests/fanoutChunkingTest.js
+
+Unit tests of the shared permessage-deflate payloads:
+
+    make test-shareddeflate
+
 ## Fuzz tests
 
 Note that these tests need a well populated DB. For best coverage, use the [wellordered 500k](https://wiki.wellorder.net/wiki/nostr-datasets/) data-set:
