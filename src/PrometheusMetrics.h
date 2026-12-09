@@ -108,6 +108,7 @@ public:
     // Connection tracking
     Gauge activeConnections;
     Counter slowClientTerminations;
+    Gauge fanoutBacklog;
 
     // AUTH metrics
     Counter authChallengesSentTotal;
@@ -174,6 +175,10 @@ public:
         out << "# HELP strfry_slow_client_terminations_total Connections closed for exceeding relay.maxPendingOutboundBytes\n";
         out << "# TYPE strfry_slow_client_terminations_total counter\n";
         out << "strfry_slow_client_terminations_total " << slowClientTerminations.get() << "\n";
+
+        out << "# HELP strfry_fanout_backlog New-event deliveries to subscribers waiting on the websocket thread\n";
+        out << "# TYPE strfry_fanout_backlog gauge\n";
+        out << "strfry_fanout_backlog " << fanoutBacklog.get() << "\n";
 
         // AUTH metrics
         out << "# HELP strfry_auth_challenges_sent_total AUTH challenges sent to clients\n";

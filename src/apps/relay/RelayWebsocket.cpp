@@ -89,6 +89,17 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
     std::string tempBuf;
     tempBuf.reserve(cfg().events__maxEventSize + MAX_SUBID_SIZE + 100);
 
+    // New events waiting to be delivered to subscribers. They are delivered in
+    // timeslices of relay.fanoutTimesliceMicroseconds, after all other queued
+    // output, so that a large burst of new events cannot keep the websocket
+    // thread away from reads, pings, OK, EOSE and new REQs for long.
+    struct PendingFanout {
+        MsgWebsocket::SendEventToBatch batch;
+        size_t next = 0; // index of the next recipient in batch.list
+    };
+    std::deque<PendingFanout> pendingFanout;
+    uint64_t pendingFanoutRecipients = 0;
+
 
     auto supportedNips = [](const ConfigValues &c){
         tao::json::value output = tao::json::value::array({ 1, 2, 4, 9, 11, 28, 40, 59, 70 });
@@ -371,49 +382,41 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
     std::function<void()> asyncCb = [&]{
         auto newMsgs = thr.inbox.pop_all_no_wait();
 
-        auto doSend = [&](uint64_t connId, std::string_view payload, uWS::OpCode opCode){
-            auto it = connIdToConnection.find(connId);
-            if (it == connIdToConnection.end()) return;
-            auto &c = *it->second;
-            if (c.terminating) return;
+        // uWS invokes this exactly once per send() on every path:
+        //   - immediate send success          (ws != nullptr, cancelled=false)
+        //   - immediate send failure          (ws != nullptr, cancelled=true)
+        //   - queued drain success            (ws != nullptr, cancelled=false)
+        //   - socket teardown (onEnd flush)   (ws == nullptr, cancelled=true)
+        // The teardown path runs after our onDisconnection handler has
+        // already logged and deleted the Connection, so we must not
+        // dereference anything via ws in that case. Gate on ws.
+        //
+        // ws is also non-null after a close handshake: WebSocket::close()
+        // (client sent CLOSE) calls onDisconnection, which deletes the
+        // Connection, and then keeps draining the queued sends, calling
+        // us with a live ws. At that point the user data is no longer a
+        // Connection: close() -> startTimeout() overwrites it with a
+        // uS::Timer*. Once onDisconnection has run, the socket is either
+        // closed (callbacks get ws == nullptr) or shutting down, so
+        // gating on both means we only touch live Connections.
+        static constexpr auto sendCompleted = [](uWS::WebSocket<uWS::SERVER> *ws, void *data, bool /*cancelled*/, void * /*reserved*/){
+            if (!ws) return;
+            if (ws->isShuttingDown()) return;
+            auto *conn = static_cast<Connection*>(ws->getUserData());
+            if (!conn) return;
+            conn->stats.pendingOutbound -= reinterpret_cast<uintptr_t>(data);
+        };
 
-            // Track bytes still inside uWS's outbound path (either queued or
-            // partially sent). Increment before send(), decrement in the
-            // completion callback. The payload size is smuggled through the
-            // callback's user-data pointer so the callback captures nothing and
-            // decays to a plain function pointer.
-            const size_t payloadSize = payload.size();
+        // Track bytes still inside uWS's outbound path (either queued or
+        // partially sent). Increment before send(), decrement in the
+        // completion callback. The payload size is smuggled through the
+        // callback's user-data pointer so the callback captures nothing and
+        // decays to a plain function pointer. sendFn performs the send and
+        // returns the number of bytes on the wire (after compression).
+        auto sendTracked = [&](Connection &c, size_t payloadSize, auto &&sendFn){
             c.stats.pendingOutbound += payloadSize;
 
-            size_t compressedSize;
-
-            auto cb = [](uWS::WebSocket<uWS::SERVER> *ws, void *data, bool /*cancelled*/, void * /*reserved*/){
-                // uWS invokes this exactly once per send() on every path:
-                //   - immediate send success          (ws != nullptr, cancelled=false)
-                //   - immediate send failure          (ws != nullptr, cancelled=true)
-                //   - queued drain success            (ws != nullptr, cancelled=false)
-                //   - socket teardown (onEnd flush)   (ws == nullptr, cancelled=true)
-                // The teardown path runs after our onDisconnection handler has
-                // already logged and deleted the Connection, so we must not
-                // dereference anything via ws in that case. Gate on ws.
-                //
-                // ws is also non-null after a close handshake: WebSocket::close()
-                // (client sent CLOSE) calls onDisconnection, which deletes the
-                // Connection, and then keeps draining the queued sends, calling
-                // us with a live ws. At that point the user data is no longer a
-                // Connection: close() -> startTimeout() overwrites it with a
-                // uS::Timer*. Once onDisconnection has run, the socket is either
-                // closed (callbacks get ws == nullptr) or shutting down, so
-                // gating on both means we only touch live Connections.
-                if (!ws) return;
-                if (ws->isShuttingDown()) return;
-                auto *conn = static_cast<Connection*>(ws->getUserData());
-                if (!conn) return;
-                conn->stats.pendingOutbound -= reinterpret_cast<uintptr_t>(data);
-            };
-            c.websocket->send(payload.data(), payloadSize, opCode, cb,
-                              reinterpret_cast<void*>(static_cast<uintptr_t>(payloadSize)),
-                              true, &compressedSize);
+            size_t compressedSize = sendFn(reinterpret_cast<void*>(static_cast<uintptr_t>(payloadSize)));
             c.stats.bytesUp += payloadSize;
             c.stats.bytesUpCompressed += compressedSize;
 
@@ -432,8 +435,20 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
                 c.terminating = true;
                 pendingTerminations.push_back(c.connId);
                 armDeferred();
-                return;
             }
+        };
+
+        auto doSend = [&](uint64_t connId, std::string_view payload, uWS::OpCode opCode){
+            auto it = connIdToConnection.find(connId);
+            if (it == connIdToConnection.end()) return;
+            auto &c = *it->second;
+            if (c.terminating) return;
+
+            sendTracked(c, payload.size(), [&](void *cbData){
+                size_t compressedSize;
+                c.websocket->send(payload.data(), payload.size(), opCode, sendCompleted, cbData, true, &compressedSize);
+                return compressedSize;
+            });
         };
 
         // Is output of this subscription generation still wanted? Output of a
@@ -448,6 +463,62 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
             return true;
         };
 
+        // Delivers pending new events to their subscribers until the timeslice is
+        // used up. Returns true if some are left for later.
+        auto deliverFanout = [&]{
+            const uint64_t budgetUs = cfg().relay__fanoutTimesliceMicroseconds;
+            const uint64_t startUs = hoytech::curr_time_us();
+            uint64_t numSent = 0;
+            bool more = false;
+
+            while (!pendingFanout.empty()) {
+                auto &pf = pendingFanout.front();
+                auto &batch = pf.batch;
+                const auto &evJson = batch.evJson;
+
+                // tempBuf holds the message with room for the longest subId in front
+                tempBuf.reserve(13 + MAX_SUBID_SIZE + evJson.size());
+                tempBuf.resize(10 + MAX_SUBID_SIZE);
+                tempBuf += "\",";
+                tempBuf += evJson;
+                tempBuf += "]";
+
+                for (; pf.next < batch.list.size(); pf.next++) {
+                    if (budgetUs && numSent && hoytech::curr_time_us() - startUs >= budgetUs) {
+                        more = true;
+                        break;
+                    }
+
+                    auto &item = batch.list[pf.next];
+                    pendingFanoutRecipients--;
+
+                    if (!subOutputAllowed(item.connId, item.subId, item.generation, false)) continue;
+
+                    auto it = connIdToConnection.find(item.connId);
+                    if (it == connIdToConnection.end()) continue;
+                    auto &c = *it->second;
+                    if (c.terminating) continue;
+
+                    numSent++;
+                    auto subIdSv = item.subId.sv();
+                    size_t payloadSize = 13 + subIdSv.size() + evJson.size();
+
+                    auto *p = tempBuf.data() + MAX_SUBID_SIZE - subIdSv.size();
+                    memcpy(p, "[\"EVENT\",\"", 10);
+                    memcpy(p + 10, subIdSv.data(), subIdSv.size());
+                    doSend(item.connId, std::string_view(p, payloadSize), uWS::OpCode::TEXT);
+                }
+
+                if (more) break;
+                pendingFanout.pop_front();
+            }
+
+            if (numSent) PrometheusMetrics::getInstance().nostrRelayMessages.inc("EVENT", numSent);
+            PrometheusMetrics::getInstance().fanoutBacklog.set(pendingFanoutRecipients);
+
+            return more;
+        };
+
         for (auto &newMsg : newMsgs) {
             if (auto msg = std::get_if<MsgWebsocket::Send>(&newMsg.msg)) {
                 if (msg->sub && !subOutputAllowed(msg->connId, msg->sub->subId, msg->sub->generation, msg->sub->terminal)) continue;
@@ -455,21 +526,9 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
             } else if (auto msg = std::get_if<MsgWebsocket::SendBinary>(&newMsg.msg)) {
                 doSend(msg->connId, msg->payload, uWS::OpCode::BINARY);
             } else if (auto msg = std::get_if<MsgWebsocket::SendEventToBatch>(&newMsg.msg)) {
-                tempBuf.reserve(13 + MAX_SUBID_SIZE + msg->evJson.size());
-                tempBuf.resize(10 + MAX_SUBID_SIZE);
-                tempBuf += "\",";
-                tempBuf += msg->evJson;
-                tempBuf += "]";
-
-                for (auto &item : msg->list) {
-                    if (!subOutputAllowed(item.connId, item.subId, item.generation, false)) continue;
-                    PROM_INC_RELAY_MSG("EVENT");
-                    auto subIdSv = item.subId.sv();
-                    auto *p = tempBuf.data() + MAX_SUBID_SIZE - subIdSv.size();
-                    memcpy(p, "[\"EVENT\",\"", 10);
-                    memcpy(p + 10, subIdSv.data(), subIdSv.size());
-                    doSend(item.connId, std::string_view(p, 13 + subIdSv.size() + msg->evJson.size()), uWS::OpCode::TEXT);
-                }
+                // Delivered below, after the other messages (see PendingFanout)
+                pendingFanoutRecipients += msg->list.size();
+                pendingFanout.push_back(PendingFanout{ std::move(*msg) });
             } else if (auto msg = std::get_if<MsgWebsocket::SubOpen>(&newMsg.msg)) {
                 auto it = connIdToConnection.find(msg->connId);
                 if (it != connIdToConnection.end()) it->second->subGenerations.insert_or_assign(msg->subId, msg->generation);
@@ -484,6 +543,9 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
                 armDeferred();
             }
         }
+
+        // Out of time: let the event loop serve the sockets, then come back here
+        if (deliverFanout()) hubTrigger->send();
     };
 
     deferredCb = [&]{
