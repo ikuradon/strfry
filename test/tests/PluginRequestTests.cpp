@@ -49,9 +49,13 @@ int main() {
             tags += "[\"" + randStr(3) + "\",\"" + randStr(6) + "\"]";
         }
         tags += "]";
+        // ids as clients may write them: from_hex() also accepts upper case and a 0x prefix
+        std::string idStr = (i % 4 == 0) ? std::string(64, 'A') : (i % 4 == 1) ? "0x" + std::string(64, 'a') : (i % 4 == 2) ? "aBcD" + std::string(60, 'e') : std::string(64, 'a');
+        // content that looks like the id key: ","id":"fake (escaped in JSON)
+        std::string content = randStr(10) + ((i % 5 == 0) ? std::string("\\\",\\\"id\\\":\\\"fake") : std::string()) + randStr(10);
         std::string raw = "{\"sig\":\"" + std::string(128, 'f') + "\",\"kind\":" + std::to_string(rng() % 40000) +
-            ",\"extra\":1,\"content\":\"" + randStr(20) + "\",\"tags\":" + tags + ",\"pubkey\":\"" + std::string(64, 'b') +
-            "\",\"id\":\"" + std::string(64, 'a') + "\",\"created_at\":" + std::to_string(1700000000 + (rng() % 100000000)) + "}";
+            ",\"extra\":1,\"content\":\"" + content + "\",\"tags\":" + tags + ",\"pubkey\":\"" + std::string(64, 'b') +
+            "\",\"id\":\"" + idStr + "\",\"created_at\":" + std::to_string(1700000000 + (rng() % 100000000)) + "}";
 
         std::string jsonStr = normalise(raw);
         auto evJson = tao::json::from_string(jsonStr);
@@ -62,6 +66,11 @@ int main() {
 
         auto a = pluginRequestFromValue(evJson, receivedAt, sourceType, sourceInfo, authed);
         auto b = pluginRequestFromJsonStr(jsonStr, receivedAt, sourceType, sourceInfo, authed);
+        auto idFromStr = eventIdFromJsonStr(jsonStr);
+        if (!idFromStr || *idFromStr != evJson.at("id").get_string() || *idFromStr != idStr) {
+            std::cerr << "FAIL: id extraction: " << (idFromStr ? *idFromStr : "(none)") << " vs " << idStr << "\n  " << jsonStr << "\n";
+            return EXIT_FAILURE;
+        }
         if (a != b) {
             std::cerr << "FAIL: request mismatch\n  value:   " << a << "\n  jsonStr: " << b << "\n";
             return EXIT_FAILURE;
@@ -69,6 +78,6 @@ int main() {
         checked++;
     }
 
-    std::cout << "PluginRequest: " << checked << " requests identical\n";
+    std::cout << "PluginRequest: " << checked << " requests identical, ids extracted\n";
     return 0;
 }
