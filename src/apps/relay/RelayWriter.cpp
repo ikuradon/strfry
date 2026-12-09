@@ -124,7 +124,7 @@ void RelayServer::runWriter(ThreadPool<MsgWriter>::Thread &thr) {
                 // The plugin's answer is checked against the id as the client wrote it
                 // (as before, when it came from the re-parsed JSON), not the canonical hex
                 auto eventIdHex = to_hex(PackedEventView(msg->packedStr).id());
-                auto pluginIdStr = eventIdFromJsonStr(msg->jsonStr);
+                auto pluginIdStr = plugin.empty() ? std::optional<std::string>(eventIdHex) : eventIdFromJsonStr(msg->jsonStr);
                 auto res = pluginIdStr
                     ? writePolicyPlugin.acceptEvent(plugin, msg->jsonStr, *pluginIdStr, sourceType, msg->ipAddr, msg->authed, okMsg)
                     : writePolicyPlugin.acceptEvent(plugin, plugin.empty() ? tao::json::empty_object : tao::json::from_string(msg->jsonStr), sourceType, msg->ipAddr, msg->authed, okMsg);
