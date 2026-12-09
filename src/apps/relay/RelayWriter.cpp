@@ -8,57 +8,10 @@ void RelayServer::runWriter(ThreadPool<MsgWriter>::Thread &thr) {
     PluginEventSifter writePolicyPlugin;
     NegentropyFilterCache neFilterCache;
 
-    while(1) {
-        auto newMsgs = thr.inbox.pop_all();
+    // Commits the accepted events and sends their OKs
 
-        // Filter out messages from already closed sockets
-
-        {
-            flat_hash_set<uint64_t> closedConns;
-
-            for (auto &newMsg : newMsgs) {
-                if (auto msg = std::get_if<MsgWriter::CloseConn>(&newMsg.msg)) closedConns.insert(msg->connId);
-            }
-
-            if (closedConns.size()) {
-                decltype(newMsgs) newMsgsFiltered;
-
-                for (auto &newMsg : newMsgs) {
-                    if (auto msg = std::get_if<MsgWriter::AddEvent>(&newMsg.msg)) {
-                        if (!closedConns.contains(msg->connId)) newMsgsFiltered.emplace_back(std::move(newMsg));
-                    }
-                }
-
-                std::swap(newMsgs, newMsgsFiltered);
-            }
-        }
-
-        // Prepare messages
-
-        std::vector<EventToWrite> newEvents;
-
-        for (auto &newMsg : newMsgs) {
-            if (auto msg = std::get_if<MsgWriter::AddEvent>(&newMsg.msg)) {
-                EventSourceType sourceType = msg->ipAddr.size() == 4 ? EventSourceType::IP4 : EventSourceType::IP6;
-                std::string okMsg;
-                const std::string &plugin = cfg().relay__writePolicy__plugin;
-
-                auto res = writePolicyPlugin.acceptEvent(plugin, plugin.empty() ? tao::json::empty_object : tao::json::from_string(msg->jsonStr), sourceType, msg->ipAddr, msg->authed, okMsg);
-
-                if (res == PluginEventSifterResult::Accept) {
-                    newEvents.emplace_back(std::move(msg->packedStr), std::move(msg->jsonStr), msg);
-                } else {
-                    PackedEventView packed(msg->packedStr);
-                    auto eventIdHex = to_hex(packed.id());
-
-                    if (okMsg.size()) LI << "[" << msg->connId << "] write policy blocked event " << eventIdHex << ": " << okMsg;
-
-                    sendOKResponse(msg->connId, eventIdHex, res == PluginEventSifterResult::ShadowReject, okMsg);
-                }
-            }
-        }
-
-        if (!newEvents.size()) continue;
+    auto commitEvents = [&](std::vector<EventToWrite> &newEvents) {
+        if (!newEvents.size()) return;
 
         // Do write
 
@@ -85,7 +38,8 @@ void RelayServer::runWriter(ThreadPool<MsgWriter>::Thread &thr) {
                 sendOKResponse(addEventMsg->connId, eventIdHex, false, message);
             }
 
-            continue;
+            newEvents.clear();
+            return;
         }
 
         // Log
@@ -121,5 +75,75 @@ void RelayServer::runWriter(ThreadPool<MsgWriter>::Thread &thr) {
 
             sendOKResponse(addEventMsg->connId, eventIdHex, written, message);
         }
+
+        newEvents.clear();
+    };
+
+    while(1) {
+        auto newMsgs = thr.inbox.pop_all();
+
+        // Filter out messages from already closed sockets
+
+        {
+            flat_hash_set<uint64_t> closedConns;
+
+            for (auto &newMsg : newMsgs) {
+                if (auto msg = std::get_if<MsgWriter::CloseConn>(&newMsg.msg)) closedConns.insert(msg->connId);
+            }
+
+            if (closedConns.size()) {
+                decltype(newMsgs) newMsgsFiltered;
+
+                for (auto &newMsg : newMsgs) {
+                    if (auto msg = std::get_if<MsgWriter::AddEvent>(&newMsg.msg)) {
+                        if (!closedConns.contains(msg->connId)) newMsgsFiltered.emplace_back(std::move(newMsg));
+                    }
+                }
+
+                std::swap(newMsgs, newMsgsFiltered);
+            }
+        }
+
+        // Run the plugin and commit. A backlog is committed in pieces of at most
+        // relay.writer.maxBatchEvents accepted events (or maxBatchMilliseconds),
+        // so that OKs and the delivery of new events to subscribers do not wait
+        // for the whole backlog and do not arrive all at once.
+
+        std::vector<EventToWrite> newEvents;
+        uint64_t batchStartUs = 0;
+
+        for (auto &newMsg : newMsgs) {
+            if (auto msg = std::get_if<MsgWriter::AddEvent>(&newMsg.msg)) {
+                EventSourceType sourceType = msg->ipAddr.size() == 4 ? EventSourceType::IP4 : EventSourceType::IP6;
+                std::string okMsg;
+                const std::string &plugin = cfg().relay__writePolicy__plugin;
+
+                if (newEvents.empty()) batchStartUs = hoytech::curr_time_us();
+
+                auto res = writePolicyPlugin.acceptEvent(plugin, plugin.empty() ? tao::json::empty_object : tao::json::from_string(msg->jsonStr), sourceType, msg->ipAddr, msg->authed, okMsg);
+
+                if (res == PluginEventSifterResult::Accept) {
+                    newEvents.emplace_back(std::move(msg->packedStr), std::move(msg->jsonStr), msg);
+                } else {
+                    PackedEventView packed(msg->packedStr);
+                    auto eventIdHex = to_hex(packed.id());
+
+                    if (okMsg.size()) LI << "[" << msg->connId << "] write policy blocked event " << eventIdHex << ": " << okMsg;
+
+                    sendOKResponse(msg->connId, eventIdHex, res == PluginEventSifterResult::ShadowReject, okMsg);
+                }
+
+                if (newEvents.size()) {
+                    uint64_t maxEvents = cfg().relay__writer__maxBatchEvents;
+                    uint64_t maxMs = cfg().relay__writer__maxBatchMilliseconds;
+
+                    if ((maxEvents && newEvents.size() >= maxEvents) || (maxMs && hoytech::curr_time_us() - batchStartUs >= maxMs * 1000)) {
+                        commitEvents(newEvents);
+                    }
+                }
+            }
+        }
+
+        commitEvents(newEvents);
     }
 }

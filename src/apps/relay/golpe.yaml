@@ -105,6 +105,13 @@ config:
     desc: "Per-connection cap on unsent outbound bytes buffered inside the websocket library (0 = unlimited). Default 33554432 (32 MiB) aligns with worst-case outbound for one maximal filter under default maxFilterLimit * maxEventSize. Connections exceeding this are terminated to bound memory used by slow/stalled clients."
     default: 33554432
 
+  - name: relay__writer__maxBatchEvents
+    desc: "Maximum number of accepted events the writer commits in one transaction (0 = unlimited). A backlog is written as several smaller commits, so OKs and delivery to subscribers start sooner and come in smaller pieces"
+    default: 1000
+  - name: relay__writer__maxBatchMilliseconds
+    desc: "Commit the accepted events once this much time has passed since the first of them was taken from the queue, even if maxBatchEvents is not reached (0 = no time limit). Bounds how long a slow writePolicy plugin delays OKs during a backlog"
+    default: 100
+
   - name: relay__writePolicy__plugin
     desc: "If non-empty, path to an executable script that implements the writePolicy plugin logic"
     default: ""
