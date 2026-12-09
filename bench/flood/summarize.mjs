@@ -136,6 +136,8 @@ console.log(
         probeOver3s: flood.probe.over3s,
         episodes: flood.probe.stallEpisodes,
         subscriberMaxGapMs: flood.subscribers.maxGapMs,
+        subscriberLagMs: flood.subscribers.lagMs ?? null,
+        subscriberLastEventSeconds: flood.subscribers.lastEventSeconds ?? null,
         subscriberGaps3s: flood.subscribers.gaps3s,
       },
       delivered: flood.subscribers.received,

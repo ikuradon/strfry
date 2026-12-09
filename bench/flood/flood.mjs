@@ -190,12 +190,15 @@ const runPublisher = async () => {
 
 // ---- worker: subscriber ----
 const runSubscriber = async () => {
-  const { url, count, startAt, stopAt } = workerData;
+  const { url, count, startAt, stopAt, total, seconds } = workerData;
   const stats = {
     received: 0,
     maxGapMs: 0,
     /** 3 秒以上届かなかった区間（送信中のみ） */
     gaps3s: /** @type {{ from: number, ms: number }[]} */ ([]),
+    /** delivery lag: receive time - the event's scheduled send time (sampled) */
+    lagMs: /** @type {number[]} */ ([]),
+    lastAt: 0,
   };
   const sockets = [];
   for (let s = 0; s < count; s++) {
@@ -210,6 +213,12 @@ const runSubscriber = async () => {
       const s0 = String(data);
       if (!s0.startsWith('["EVENT"')) return;
       stats.received++;
+      stats.lastAt = now;
+      const m = /synthetic flood (\d+)/.exec(s0);
+      if (m && (stats.received & 7) === 0) {
+        const at = Math.floor((Number(m[1]) / total) * seconds * 1000);
+        stats.lagMs.push(now - (startAt + at));
+      }
       if (last !== 0 && now <= stopAt) {
         const gap = now - last;
         if (gap > stats.maxGapMs) stats.maxGapMs = gap;
@@ -221,8 +230,14 @@ const runSubscriber = async () => {
     sockets.push(ws);
   }
   parentPort?.postMessage({ ready: true });
-  await new Promise((resolve) => parentPort?.once("message", resolve));
+  /** @type {any} */
+  const stop = await new Promise((resolve) => parentPort?.once("message", resolve));
+  // keep receiving until the backlog is delivered: quietMs without an EVENT, or the deadline
+  while (Date.now() < stop.deadline && (stats.lastAt === 0 || Date.now() - stats.lastAt < stop.quietMs)) {
+    await sleep(100);
+  }
   for (const ws of sockets) ws.close();
+  stats.lagMs.sort((a, b) => a - b);
   parentPort?.postMessage(stats);
 };
 
@@ -243,6 +258,8 @@ const main = async () => {
       ips: { type: "string", default: "" },
       /** 送り終えてから OK を待つ最長の秒数 */
       drainSeconds: { type: "string", default: "240" },
+      /** after the flood, how long subscribers may keep receiving the backlog (they stop after 5 s without events) */
+      subscriberDrainSeconds: { type: "string", default: "600" },
     },
   });
   const seconds = Number(values.seconds);
@@ -296,6 +313,8 @@ const main = async () => {
         count: perSub,
         startAt,
         stopAt,
+        total,
+        seconds,
       },
     });
     await new Promise((resolve) => worker.once("message", resolve));
@@ -370,7 +389,10 @@ const main = async () => {
       (w) =>
         new Promise((resolve) => {
           w.once("message", resolve);
-          w.postMessage("stop");
+          w.postMessage({
+            quietMs: 5000,
+            deadline: stopAt + Number(values.subscriberDrainSeconds) * 1000,
+          });
         }),
     ),
   );
@@ -443,6 +465,16 @@ const main = async () => {
         (a, s) => a + /** @type {any} */ (s).gaps3s.length,
         0,
       ),
+      lagMs: (() => {
+        const all = subStats.flatMap((s) => /** @type {any} */ (s).lagMs).sort((a, b) => a - b);
+        /** @param {number} q */
+        const q = (q) => all[Math.floor((all.length - 1) * q)] ?? null;
+        return { p50: q(0.5), p99: q(0.99), max: q(1) };
+      })(),
+      /** when the last EVENT arrived, in seconds after the flood started */
+      lastEventSeconds: subStats.some((s) => /** @type {any} */ (s).lastAt)
+        ? Math.round((Math.max(...subStats.map((s) => /** @type {any} */ (s).lastAt)) - startAt) / 100) / 10
+        : null,
     },
     acceptsBySec,
     rejectsBySec,
