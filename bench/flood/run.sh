@@ -4,6 +4,7 @@
 # Environment:
 #   FLOOD_IPS_FILE   file with comma-separated synthetic source IPs for x-real-ip (required; not committed)
 #   FLOOD_SLIDING    relay.compression.slidingWindow (default true)
+#   FLOOD_HYBRID     relay.compression.floodSharedDeflate (default false)
 #   FLOOD_CONF_EXTRA extra config lines appended inside relay { } (e.g. "writer { maxBatchEvents = 0 }")
 #   FLOOD_PERF       if set, take FLOOD_PERF gdb stack samples of all strfry threads during the flood
 #                    (needs the flood-perf image built from perf.Dockerfile)
@@ -33,7 +34,7 @@ docker rm -f "$relay" "$redis" >/dev/null 2>&1 || true
 docker run -d --name "$redis" --network "$net" redis:alpine >/dev/null
 
 sed -e "s#@PLUGIN@#node --import /harness/timing.mjs /writepolicy/app.mjs#" \
-  -e "s#@SLIDING@#$sliding#" \
+  -e "s#@SLIDING@#$sliding#" -e "s#@FLOODSHARED@#${FLOOD_HYBRID:-false}#" \
   -e "s#@EXTRA@#${FLOOD_CONF_EXTRA:-}#" "$here/strfry.conf.in" > "$out/strfry.conf"
 
 docker run -d --name "$relay" --network "$net" -p "127.0.0.1:$port:7777" \

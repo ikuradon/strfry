@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Ordinary traffic against a strfry image (no write policy plugin): see mix.mjs.
 #   bench/flood/mix.sh <name> <image> [mix.mjs args...]
-# FLOOD_SLIDING sets relay.compression.slidingWindow (default true).
+# FLOOD_SLIDING sets relay.compression.slidingWindow (default true), FLOOD_HYBRID
+# relay.compression.floodSharedDeflate (default false).
 # Results: bench/flood/.work/runs/<name>/ (mix.json, threads-*.txt, strfry.log).
 set -euo pipefail
 name=$1; image=$2; shift 2
@@ -11,7 +12,7 @@ relay=flood-strfry
 port=${FLOOD_PORT:-17778}
 rm -rf "$out"; mkdir -p "$out/db"
 docker rm -f "$relay" >/dev/null 2>&1 || true
-sed -e "s#@PLUGIN@##" -e "s#@SLIDING@#${FLOOD_SLIDING:-true}#" -e "s#@EXTRA@##" "$here/strfry.conf.in" > "$out/strfry.conf"
+sed -e "s#@PLUGIN@##" -e "s#@SLIDING@#${FLOOD_SLIDING:-true}#" -e "s#@FLOODSHARED@#${FLOOD_HYBRID:-false}#" -e "s#@EXTRA@##" "$here/strfry.conf.in" > "$out/strfry.conf"
 docker run -d --name "$relay" -p "127.0.0.1:$port:7777" --ulimit nofile=524288:524288 \
   -v "$out/db:/app/strfry-db" -v "$out/strfry.conf:/etc/strfry.conf:ro" "$image" --config=/etc/strfry.conf relay >/dev/null
 for _ in $(seq 50); do (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null && break; sleep 0.2; done

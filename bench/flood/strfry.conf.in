@@ -151,6 +151,9 @@ relay {
 
         # Maintain a sliding window buffer for each connection. Improves compression, but uses more memory (restart required)
         slidingWindow = @SLIDING@
+
+        # During a flood, also share compressed events with sliding-window connections
+        floodSharedDeflate = @FLOODSHARED@
     }
 
     logging {

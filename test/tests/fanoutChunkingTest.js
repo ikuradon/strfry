@@ -1,14 +1,15 @@
 // Delivery of new events in small pieces (relay.writer.maxBatchEvents,
 // relay.fanoutTimesliceMicroseconds) and from one shared compressed copy
-// (compression.slidingWindow = false) must not change what subscribers get:
-// every matching event, once, in order, after EOSE, and restricted kinds only
-// to readers allowed to see them.
+// (compression.slidingWindow = false, or compression.floodSharedDeflate for
+// sliding-window connections during the burst) must not change what subscribers
+// get: every matching event, once, in order, after EOSE, and restricted kinds
+// only to readers allowed to see them.
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
 import WebSocket from "ws";
-import { finalizeEvent } from "@nostr/tools";
+import { finalizeEvent, getEventHash } from "@nostr/tools";
 import { WsClient, waitForRelay } from "../utils/websocketClient.js";
 import { writeConfig, cleanDb, config } from "../utils/relay.js";
 import { hexToBytes, signEvent } from "../utils/events.js";
@@ -54,7 +55,7 @@ async function authAs(c, who) {
   expect(ok[2] === true, `AUTH failed: ${ok[3]}`);
 }
 
-async function burst(sliding) {
+async function burst(label) {
   const subs = {
     deflate: await connect(true),
     plain: await connect(false),
@@ -139,7 +140,6 @@ async function burst(sliding) {
   await delay(500);
   const extra = [...subs.deflate.queue, ...subs.plain.queue, ...bob.queue].filter((m) => m[0] === "EVENT");
 
-  const label = `slidingWindow=${sliding}`;
   expect(okMsgs.length === events.length && okMsgs.every((m) => m[0] === "OK" && m[2] === true), `${label}: every EVENT gets OK true (${okMsgs.length}/${events.length})`);
   expect(JSON.stringify(got1) === JSON.stringify(published), `${label}: deflate sub pub-1 gets every event once, in order (${got1.length}/${N})`);
   expect(JSON.stringify(got2) === JSON.stringify(published), `${label}: deflate sub pub-2 gets every event once, in order (${got2.length}/${N})`);
@@ -148,13 +148,25 @@ async function burst(sliding) {
   expect(extra.length === 0, `${label}: no extra events: ${JSON.stringify(extra.slice(0, 3))}`);
   expect(probeMs < 5_000, `${label}: REQ during the burst answered in ${probeMs} ms`);
 
+  // After the burst the sliding-window connection's own compressor is used again
+  // (for floodSharedDeflate: after a reset): stored events must arrive intact
+  subs.deflate.send(["REQ", "after", { kinds: [1], limit: 50 }]);
+  const after = [];
+  for (;;) {
+    const m = await subs.deflate.waitFor((m) => m[1] === "after", 5_000);
+    if (m[0] === "EOSE") break;
+    after.push(m[2]);
+  }
+  expect(after.length === 50 && after.every((ev) => getEventHash(ev) === ev.id && published.includes(ev.id)), `${label}: REQ after the burst gets 50 intact stored events (${after.length})`);
+
   for (const c of [subs.deflate, subs.plain, bob, anon, pub, probe]) await c.close();
   pass(`${label}: ${N} events, ${dmsToBob.length} DMs delivered in order; probe ${probeMs} ms`);
 }
 
-async function runWith(sliding) {
-  const dbDir = path.join(workDir, `fanout-db-${sliding}`);
-  const cfgPath = path.join(workDir, `fanout-${sliding}.conf`);
+async function runWith(sliding, floodShared = false) {
+  const label = `slidingWindow=${sliding}${floodShared ? " floodSharedDeflate" : ""}`;
+  const dbDir = path.join(workDir, `fanout-db-${sliding}-${floodShared}`);
+  const cfgPath = path.join(workDir, `fanout-${sliding}-${floodShared}.conf`);
   cleanDb(dbDir);
   writeConfig(
     config(dbDir, port) +
@@ -162,7 +174,10 @@ async function runWith(sliding) {
 relay {
   writer { maxBatchEvents = 7, maxBatchMilliseconds = 1 }
   fanoutTimesliceMicroseconds = 1
-  compression { enabled = true, slidingWindow = ${sliding} }
+  compression {
+    enabled = true, slidingWindow = ${sliding}
+    floodSharedDeflate = ${floodShared}, floodEnterBacklog = 20, floodHoldMilliseconds = 20
+  }
 }
 `,
     cfgPath,
@@ -174,8 +189,12 @@ relay {
   relay.stderr.on("data", (d) => (relayLogs += d.toString()));
   try {
     await waitForRelay(wsUrl);
-    await burst(sliding);
+    await burst(label);
     expect(relay.exitCode === null, "relay still running");
+    if (floodShared) {
+      expect(relayLogs.includes("sharing compressed events with sliding-window connections"), `${label}: shared compression was switched on`);
+      expect(relayLogs.includes("back to per-connection compression"), `${label}: and off again`);
+    }
   } catch (e) {
     throw new Error(`${e && e.stack ? e.stack : e}\n\nRelay logs (tail):\n${relayLogs.slice(-4000)}`);
   } finally {
@@ -189,6 +208,7 @@ async function main() {
   console.log("* fan-out chunking tests");
   await runWith(true);
   await runWith(false);
+  await runWith(true, true);
   console.log("All fan-out chunking tests passed!");
 }
 
