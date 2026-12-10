@@ -49,6 +49,12 @@ connection) at the cost of bandwidth: about 2 times the bytes per subscriber
 for ordinary traffic and 1.5 times during a flood. See "Bandwidth" in
 [flood-chunking.md](flood-chunking.md). It needs a restart.
 
+`relay.compression.floodSharedDeflate` (default `false`, no restart needed)
+keeps the sliding window for ordinary traffic and switches to shared
+compression only during a flood; see
+[flood-hybrid-compression.md](flood-hybrid-compression.md). Turning it on is a
+config change and is not needed for this deploy.
+
 ## After deploying
 
 * `GET /metrics` has a new gauge, `strfry_fanout_backlog`: deliveries to
