@@ -29,3 +29,10 @@ real relay.
   the process while it samples, so do not use those runs for timing.
 * Signing and the subscribers run on the same machine as strfry, so absolute
   numbers are for that machine only.
+* `mix.sh <label> <image tag> [mix.mjs options]` runs ordinary traffic
+  instead of a flood (no plugin): stored history, 200 subscribers with three
+  typical REQs each, then 10 events/s of kinds 1, 7, 6 and 0 for 120 s. It
+  reports the bytes each subscriber received on the wire and as text, the
+  delivery lag and strfry's RSS (`mix.json`). `FLOOD_SLIDING=false` (also for
+  `run.sh`) turns off `relay.compression.slidingWindow`; `flood.mjs` reports
+  subscriber wire bytes too.

@@ -50,7 +50,7 @@ done
 
 # per-thread CPU (tid utime stime, in clock ticks) of the strfry process, and the CPU of the whole container
 threads() {
-  docker exec "$relay" sh -c 'for t in /proc/1/task/*; do s=$(cat $t/stat); s=${s##*) }; set -- $s; echo "${t##*/} ${12} ${13}"; done; grep usage_usec /sys/fs/cgroup/cpu.stat' > "$1" || true
+  docker exec "$relay" sh -c 'for t in /proc/1/task/*; do s=$(cat $t/stat); s=${s##*) }; set -- $s; echo "${t##*/} ${12} ${13}"; done; grep usage_usec /sys/fs/cgroup/cpu.stat; grep -E "VmRSS|VmHWM" /proc/1/status' > "$1" || true
 }
 threads "$out/threads-start.txt"
 

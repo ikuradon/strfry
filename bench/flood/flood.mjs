@@ -199,6 +199,10 @@ const runSubscriber = async () => {
     /** delivery lag: receive time - the event's scheduled send time (sampled) */
     lagMs: /** @type {number[]} */ ([]),
     lastAt: 0,
+    /** bytes received from the TCP socket (frames after permessage-deflate) and as text */
+    wireBytes: 0,
+    textBytes: 0,
+    sockets: 0,
   };
   const sockets = [];
   for (let s = 0; s < count; s++) {
@@ -211,6 +215,7 @@ const runSubscriber = async () => {
     ws.on("message", (data) => {
       const now = Date.now();
       const s0 = String(data);
+      stats.textBytes += Buffer.byteLength(s0);
       if (!s0.startsWith('["EVENT"')) return;
       stats.received++;
       stats.lastAt = now;
@@ -236,7 +241,12 @@ const runSubscriber = async () => {
   while (Date.now() < stop.deadline && (stats.lastAt === 0 || Date.now() - stats.lastAt < stop.quietMs)) {
     await sleep(100);
   }
-  for (const ws of sockets) ws.close();
+  for (const ws of sockets) {
+    // @ts-ignore
+    stats.wireBytes += ws._socket?.bytesRead ?? 0;
+    stats.sockets++;
+    ws.close();
+  }
   stats.lagMs.sort((a, b) => a - b);
   parentPort?.postMessage(stats);
 };
@@ -471,6 +481,8 @@ const main = async () => {
         const q = (q) => all[Math.floor((all.length - 1) * q)] ?? null;
         return { p50: q(0.5), p99: q(0.99), max: q(1) };
       })(),
+      wireBytesPerSubscriber: Math.round(subStats.reduce((a, s) => a + /** @type {any} */ (s).wireBytes, 0) / Math.max(1, subStats.reduce((a, s) => a + /** @type {any} */ (s).sockets, 0))),
+      textBytesPerSubscriber: Math.round(subStats.reduce((a, s) => a + /** @type {any} */ (s).textBytes, 0) / Math.max(1, subStats.reduce((a, s) => a + /** @type {any} */ (s).sockets, 0))),
       /** when the last EVENT arrived, in seconds after the flood started */
       lastEventSeconds: subStats.some((s) => /** @type {any} */ (s).lastAt)
         ? Math.round((Math.max(...subStats.map((s) => /** @type {any} */ (s).lastAt)) - startAt) / 100) / 10

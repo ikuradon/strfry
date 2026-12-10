@@ -3,6 +3,7 @@
   "private": true,
   "description": "write policy の計測用ハーネス（strfry・Redis・合成の洪水）。本体の依存とは分ける",
   "dependencies": {
+    "nostr-tools": "2.17.0",
     "ws": "8.18.3"
   }
 }

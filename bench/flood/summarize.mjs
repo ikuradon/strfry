@@ -79,7 +79,7 @@ const readThreads = (f) => {
   for (const line of readFileSync(join(dir, f), "utf8").split("\n")) {
     const p = line.trim().split(/\s+/);
     if (p[0] === "usage_usec") m.set("container", Number(p[1]) / 10000);
-    else if (p.length === 3) m.set(p[0], Number(p[1]) + Number(p[2]));
+    else if (p.length === 3 && /^\d+$/.test(p[0])) m.set(p[0], Number(p[1]) + Number(p[2]));
   }
   return m;
 };
@@ -138,6 +138,8 @@ console.log(
         subscriberMaxGapMs: flood.subscribers.maxGapMs,
         subscriberLagMs: flood.subscribers.lagMs ?? null,
         subscriberLastEventSeconds: flood.subscribers.lastEventSeconds ?? null,
+        subscriberWireBytes: flood.subscribers.wireBytesPerSubscriber ?? null,
+        subscriberTextBytes: flood.subscribers.textBytesPerSubscriber ?? null,
         subscriberGaps3s: flood.subscribers.gaps3s,
       },
       delivered: flood.subscribers.received,
@@ -149,6 +151,16 @@ console.log(
       },
       strfryLog: counts,
       cpuSeconds,
+      // strfry process memory (kB) at start and end of the run (VmHWM = peak)
+      memory: (() => {
+        /** @param {string} f */
+        const mem = (f) => {
+          if (!existsSync(join(dir, f))) return null;
+          const t = readFileSync(join(dir, f), "utf8");
+          return { rssKb: Number(/VmRSS:\s+(\d+)/.exec(t)?.[1] ?? NaN), hwmKb: Number(/VmHWM:\s+(\d+)/.exec(t)?.[1] ?? NaN) };
+        };
+        return { start: mem("threads-start.txt"), end: mem("threads-end.txt") };
+      })(),
       wallSeconds: flood.drainSeconds,
     },
     null,
