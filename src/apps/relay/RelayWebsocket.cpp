@@ -149,6 +149,7 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
     } flood;
     // While on and idle, check again after floodHoldMilliseconds (the check
     // otherwise only runs when the websocket thread gets work)
+    auto floodHoldMs = []{ return std::clamp<uint64_t>(cfg().relay__compression__floodHoldMilliseconds, 1, 3600000); };
     bool floodTimerArmed = false;
     uS::Timer *floodTimer = nullptr;
     std::function<void()> floodTimerCb;
@@ -654,7 +655,7 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
             // at least floodEnterLoadPercent of a whole window with per-connection
             // compression: a single large batch (one event to very many subscribers)
             // makes a backlog but no lasting load, and must not switch it on and off.
-            const uint64_t holdUs = std::max<uint64_t>(cfg().relay__compression__floodHoldMilliseconds, 1) * 1000;
+            const uint64_t holdUs = floodHoldMs() * 1000;
             const double queuedPercent = 100.0 * flood.arrivals * flood.ownCostUs / holdUs;
             if (!flood.on && enter && pendingFanoutRecipients >= enter && queuedPercent >= cfg().relay__compression__floodEnterLoadPercent) {
                 setFlood(true, "backlog");
@@ -715,7 +716,7 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
             floodTimer->start([](uS::Timer *t){
                 t->stop(); // one-shot (see armDeferred)
                 (*static_cast<std::function<void()> *>(t->getData()))();
-            }, (int) std::min<uint64_t>(std::max<uint64_t>(cfg().relay__compression__floodHoldMilliseconds, 1) + 1, 3600000), 0);
+            }, (int) floodHoldMs() + 1, 0);
         }
     };
 

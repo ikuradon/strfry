@@ -143,7 +143,7 @@ config:
     desc: "floodSharedDeflate: stop when delivering the new events of the last floodHoldMilliseconds with each connection's own compressor is estimated to take less than this share of the websocket thread"
     default: 50
   - name: relay__compression__floodHoldMilliseconds
-    desc: "floodSharedDeflate: how often the stop condition is checked (the shortest time it stays on; at least 1)"
+    desc: "floodSharedDeflate: how often the stop condition is checked (the shortest time it stays on; 1 to 3600000)"
     default: 2000
 
   - name: relay__logging__dumpInAll
