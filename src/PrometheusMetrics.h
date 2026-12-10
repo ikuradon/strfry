@@ -109,6 +109,7 @@ public:
     Gauge activeConnections;
     Counter slowClientTerminations;
     Gauge fanoutBacklog;
+    Gauge fanoutSharedCompression;
 
     // AUTH metrics
     Counter authChallengesSentTotal;
@@ -179,6 +180,10 @@ public:
         out << "# HELP strfry_fanout_backlog New-event deliveries to subscribers waiting on the websocket thread\n";
         out << "# TYPE strfry_fanout_backlog gauge\n";
         out << "strfry_fanout_backlog " << fanoutBacklog.get() << "\n";
+
+        out << "# HELP strfry_fanout_shared_compression 1 while relay.compression.floodSharedDeflate sends new events to sliding-window connections from a shared compressed copy\n";
+        out << "# TYPE strfry_fanout_shared_compression gauge\n";
+        out << "strfry_fanout_shared_compression " << fanoutSharedCompression.get() << "\n";
 
         // AUTH metrics
         out << "# HELP strfry_auth_challenges_sent_total AUTH challenges sent to clients\n";

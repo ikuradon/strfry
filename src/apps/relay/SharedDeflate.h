@@ -13,8 +13,10 @@
 // prefix (["EVENT","<subId>",) goes in front as a stored (uncompressed) block, and the
 // event JSON is deflated once.
 //
-// Connections with a sliding window must not use this: their client keeps the previous
-// messages as history, which the per-connection compressor in uWS relies on.
+// A connection with a sliding window may get such a payload too (it refers to nothing
+// before it, which any inflater accepts), but the client then has bytes in its window
+// that the connection's own compressor in uWS never saw: that compressor must be reset
+// before it compresses again (relay.compression.floodSharedDeflate does this).
 class SharedDeflate {
     z_stream strm{};
     bool ready = false;

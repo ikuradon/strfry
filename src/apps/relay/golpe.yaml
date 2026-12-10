@@ -130,6 +130,18 @@ config:
     desc: "Maintain a sliding window buffer for each connection. Improves compression, but uses more memory"
     default: true
     noReload: true
+  - name: relay__compression__floodSharedDeflate
+    desc: "During a flood of new events (see floodEnterBacklog), also send new events to sliding-window connections from one shared compressed copy, as without a sliding window, and go back to each connection's own compressor afterwards. Costs bandwidth only while it is active"
+    default: false
+  - name: relay__compression__floodEnterBacklog
+    desc: "floodSharedDeflate: start when this many new-event deliveries wait for the websocket thread"
+    default: 10000
+  - name: relay__compression__floodExitLoadPercent
+    desc: "floodSharedDeflate: stop when delivering the new events of the last floodHoldMilliseconds with each connection's own compressor is estimated to take less than this share of the websocket thread"
+    default: 50
+  - name: relay__compression__floodHoldMilliseconds
+    desc: "floodSharedDeflate: how often the stop condition is checked (the shortest time it stays on)"
+    default: 2000
 
   - name: relay__logging__dumpInAll
     desc: "Dump all incoming messages"

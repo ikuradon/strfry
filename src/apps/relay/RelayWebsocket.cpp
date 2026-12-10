@@ -8,6 +8,19 @@
 #include "SharedDeflate.h"
 
 
+// uWS keeps a connection's own compressor (the server side of its sliding window)
+// in a protected member. relay.compression.floodSharedDeflate has to reset it; a
+// pointer to the member formed through a derived class is the standard way to
+// reach a protected member without changing uWS.
+namespace {
+struct UwsSlidingWindow : uWS::WebSocket<uWS::SERVER> {
+    static z_stream *of(uWS::WebSocket<uWS::SERVER> *ws) {
+        return static_cast<z_stream *>(ws->*(&UwsSlidingWindow::slidingDeflateWindow));
+    }
+};
+}
+
+
 
 static std::string preGenerateHttpResponse(const std::string &contentType, const std::string &content, const std::string &extraHeaders = "") {
     std::string output = "HTTP/1.1 200 OK\r\n";
@@ -48,6 +61,14 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
         // permessage-deflate negotiated without a server sliding window: new events
         // can be sent from one shared compressed copy (see SharedDeflate.h)
         bool sharedDeflate = false;
+        // permessage-deflate with a server sliding window (uWS compresses each message
+        // with this connection's own compressor)
+        bool slidingWindow = false;
+        // A shared compressed message went out on this sliding-window connection
+        // (floodSharedDeflate). The client has its bytes in its window, the server's
+        // compressor does not, so the compressor's history no longer matches the
+        // client's: it is reset before its next use.
+        bool windowStale = false;
 
         Connection(uWS::WebSocket<uWS::SERVER> *p, uint64_t connId_)
             : websocket(p), connId(connId_), connectedTimestamp(hoytech::curr_time_us()) { }
@@ -107,6 +128,20 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
     SharedDeflate sharedDeflate;
     std::string sharedDeflateBody; // the compressed event (and closing bracket) for sharedDeflate connections
     std::string sharedDeflateFrame;
+
+    // relay.compression.floodSharedDeflate: while on, sliding-window connections get
+    // new events from the shared compressed copy too. It starts when the fan-out
+    // backlog reaches floodEnterBacklog. Every floodHoldMilliseconds it estimates how
+    // much of the websocket thread the deliveries queued in that time would need with
+    // each connection's own compressor (count x measured cost of such a delivery), and
+    // stops below floodExitLoadPercent once the backlog is under floodEnterBacklog.
+    struct {
+        bool on = false;
+        uint64_t windowStartUs = 0;
+        uint64_t arrivals = 0;        // deliveries queued in this window
+        uint64_t ownUs = 0, ownN = 0; // time and count of deliveries through a connection's own compressor in this window
+        double ownCostUs = 50;        // estimated time of one such delivery (measured; this is a first guess)
+    } flood;
 
 
     auto supportedNips = [](const ConfigValues &c){
@@ -331,6 +366,7 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
         bool compEnabled, compSlidingWindow;
         ws->getCompressionState(compEnabled, compSlidingWindow);
         c->sharedDeflate = compEnabled && !compSlidingWindow;
+        c->slidingWindow = compEnabled && compSlidingWindow;
         LI << "[" << connId << "] Connect from " << renderIP(c->ipAddr)
            << " compression=" << (compEnabled ? 'Y' : 'N')
            << " sliding=" << (compSlidingWindow ? 'Y' : 'N')
@@ -455,6 +491,11 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
             auto &c = *it->second;
             if (c.terminating) return;
 
+            if (c.windowStale) {
+                c.windowStale = false;
+                if (auto *w = UwsSlidingWindow::of(c.websocket)) deflateReset(w);
+            }
+
             sendTracked(c, payload.size(), [&](void *cbData){
                 size_t compressedSize;
                 c.websocket->send(payload.data(), payload.size(), opCode, sendCompleted, cbData, true, &compressedSize);
@@ -478,9 +519,24 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
         // used up. Returns true if some are left for later.
         auto deliverFanout = [&]{
             const uint64_t budgetUs = cfg().relay__fanoutTimesliceMicroseconds;
+            const bool measure = cfg().relay__compression__floodSharedDeflate;
+            const bool floodShared = flood.on;
             const uint64_t startUs = hoytech::curr_time_us();
             uint64_t numSent = 0;
             bool more = false;
+
+            // For floodSharedDeflate: the time from one recipient to the next is
+            // charged to the previous one if it went through its own compressor
+            uint64_t lastUs = startUs;
+            bool lastOwn = false;
+            auto charge = [&](uint64_t nowUs){
+                if (lastOwn) {
+                    flood.ownUs += nowUs - lastUs;
+                    flood.ownN++;
+                }
+                lastUs = nowUs;
+                lastOwn = false;
+            };
 
             while (!pendingFanout.empty()) {
                 auto &pf = pendingFanout.front();
@@ -496,9 +552,13 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
                 tempBuf += "]";
 
                 for (; pf.next < batch.list.size(); pf.next++) {
-                    if (budgetUs && numSent && hoytech::curr_time_us() - startUs >= budgetUs) {
-                        more = true;
-                        break;
+                    if (budgetUs || measure) {
+                        uint64_t nowUs = hoytech::curr_time_us();
+                        if (measure) charge(nowUs);
+                        if (budgetUs && numSent && nowUs - startUs >= budgetUs) {
+                            more = true;
+                            break;
+                        }
                     }
 
                     auto &item = batch.list[pf.next];
@@ -515,7 +575,7 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
                     auto subIdSv = item.subId.sv();
                     size_t payloadSize = 13 + subIdSv.size() + evJson.size();
 
-                    if (c.sharedDeflate && !bodyCompressFailed) {
+                    if ((c.sharedDeflate || (floodShared && c.slidingWindow)) && !bodyCompressFailed) {
                         if (!bodyCompressed) {
                             bodyCompressed = true;
                             std::string_view body(tempBuf.data() + 10 + MAX_SUBID_SIZE + 2, evJson.size() + 1); // event + "]"
@@ -537,6 +597,7 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
                                 uWS::WebSocket<uWS::SERVER>::finalizeMessage(prepared);
                                 return sharedDeflateFrame.size();
                             });
+                            if (c.slidingWindow) c.windowStale = true;
                             continue;
                         }
                     }
@@ -545,16 +606,60 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
                     memcpy(p, "[\"EVENT\",\"", 10);
                     memcpy(p + 10, subIdSv.data(), subIdSv.size());
                     doSend(item.connId, std::string_view(p, payloadSize), uWS::OpCode::TEXT);
+                    lastOwn = c.slidingWindow;
                 }
 
                 if (more) break;
                 pendingFanout.pop_front();
             }
 
+            if (measure) charge(hoytech::curr_time_us());
+
             if (numSent) PrometheusMetrics::getInstance().nostrRelayMessages.inc("EVENT", numSent);
             PrometheusMetrics::getInstance().fanoutBacklog.set(pendingFanoutRecipients);
 
             return more;
+        };
+
+        auto setFlood = [&](bool on, const char *why){
+            flood.on = on;
+            PrometheusMetrics::getInstance().fanoutSharedCompression.set(on ? 1 : 0);
+            LI << (on ? "Fan-out: sharing compressed events with sliding-window connections" : "Fan-out: back to per-connection compression")
+               << " (" << why << ", " << pendingFanoutRecipients << " deliveries waiting, "
+               << (uint64_t)flood.ownCostUs << " us per delivery with its own compressor)";
+        };
+
+        auto updateFlood = [&]{
+            if (!cfg().relay__compression__floodSharedDeflate) {
+                if (flood.on) setFlood(false, "disabled");
+                flood = {};
+                return;
+            }
+
+            const uint64_t nowUs = hoytech::curr_time_us();
+            const uint64_t enter = cfg().relay__compression__floodEnterBacklog;
+            if (!flood.windowStartUs) flood.windowStartUs = nowUs;
+
+            if (!flood.on && enter && pendingFanoutRecipients >= enter) {
+                setFlood(true, "backlog");
+                flood.windowStartUs = nowUs;
+                flood.arrivals = 0;
+                return;
+            }
+
+            const uint64_t elapsedUs = nowUs - flood.windowStartUs;
+            if (elapsedUs < cfg().relay__compression__floodHoldMilliseconds * 1000) return;
+
+            if (flood.ownN >= 100) flood.ownCostUs = (double)flood.ownUs / flood.ownN;
+            double loadPercent = 100.0 * flood.arrivals * flood.ownCostUs / elapsedUs;
+
+            if (flood.on && loadPercent < cfg().relay__compression__floodExitLoadPercent && pendingFanoutRecipients < enter) {
+                setFlood(false, "load");
+            }
+
+            flood.windowStartUs = nowUs;
+            flood.arrivals = 0;
+            flood.ownUs = flood.ownN = 0;
         };
 
         for (auto &newMsg : newMsgs) {
@@ -566,6 +671,7 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
             } else if (auto msg = std::get_if<MsgWebsocket::SendEventToBatch>(&newMsg.msg)) {
                 // Delivered below, after the other messages (see PendingFanout)
                 pendingFanoutRecipients += msg->list.size();
+                flood.arrivals += msg->list.size();
                 pendingFanout.push_back(PendingFanout{ std::move(*msg) });
             } else if (auto msg = std::get_if<MsgWebsocket::SubOpen>(&newMsg.msg)) {
                 auto it = connIdToConnection.find(msg->connId);
@@ -581,6 +687,8 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
                 armDeferred();
             }
         }
+
+        updateFlood();
 
         // Out of time: let the event loop serve the sockets, then come back here
         if (deliverFanout()) hubTrigger->send();
