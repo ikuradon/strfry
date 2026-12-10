@@ -131,7 +131,8 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
 
     // relay.compression.floodSharedDeflate: while on, sliding-window connections get
     // new events from the shared compressed copy too. It starts when the fan-out
-    // backlog reaches floodEnterBacklog. Every floodHoldMilliseconds it estimates how
+    // backlog reaches floodEnterBacklog and the deliveries queued in the current
+    // window would need floodEnterLoadPercent of a window (see updateFlood). Every floodHoldMilliseconds it estimates how
     // much of the websocket thread the deliveries queued in that time would need with
     // each connection's own compressor (count x measured cost of such a delivery), and
     // stops below floodExitLoadPercent once the backlog is under floodEnterBacklog.
@@ -146,6 +147,11 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
         uint64_t ownUs = 0, ownN = 0; // time and count of deliveries through a connection's own compressor in this window
         double ownCostUs = 50;        // estimated time of one such delivery (measured; this is a first guess)
     } flood;
+    // While on and idle, check again after floodHoldMilliseconds (the check
+    // otherwise only runs when the websocket thread gets work)
+    bool floodTimerArmed = false;
+    uS::Timer *floodTimer = nullptr;
+    std::function<void()> floodTimerCb;
 
 
     auto supportedNips = [](const ConfigValues &c){
@@ -644,7 +650,13 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
             const uint64_t enter = cfg().relay__compression__floodEnterBacklog;
             if (!flood.windowStartUs) flood.windowStartUs = nowUs;
 
-            if (!flood.on && enter && pendingFanoutRecipients >= enter) {
+            // Start only if the deliveries queued so far in this window would also need
+            // at least floodEnterLoadPercent of a whole window with per-connection
+            // compression: a single large batch (one event to very many subscribers)
+            // makes a backlog but no lasting load, and must not switch it on and off.
+            const uint64_t holdUs = std::max<uint64_t>(cfg().relay__compression__floodHoldMilliseconds, 1) * 1000;
+            const double queuedPercent = 100.0 * flood.arrivals * flood.ownCostUs / holdUs;
+            if (!flood.on && enter && pendingFanoutRecipients >= enter && queuedPercent >= cfg().relay__compression__floodEnterLoadPercent) {
                 setFlood(true, "backlog");
                 flood.windowStartUs = nowUs;
                 flood.arrivals = 0;
@@ -652,7 +664,7 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
             }
 
             const uint64_t elapsedUs = nowUs - flood.windowStartUs;
-            if (elapsedUs < std::max<uint64_t>(cfg().relay__compression__floodHoldMilliseconds, 1) * 1000) return;
+            if (elapsedUs < holdUs) return;
 
             if (flood.ownN >= 100) flood.ownCostUs = (double)flood.ownUs / flood.ownN;
             double loadPercent = 100.0 * flood.arrivals * flood.ownCostUs / elapsedUs;
@@ -696,7 +708,15 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
         updateFlood();
 
         // Out of time: let the event loop serve the sockets, then come back here
-        if (deliverFanout()) hubTrigger->send();
+        if (deliverFanout()) {
+            hubTrigger->send();
+        } else if (flood.on && !floodTimerArmed) {
+            floodTimerArmed = true;
+            floodTimer->start([](uS::Timer *t){
+                t->stop(); // one-shot (see armDeferred)
+                (*static_cast<std::function<void()> *>(t->getData()))();
+            }, (int) std::min<uint64_t>(std::max<uint64_t>(cfg().relay__compression__floodHoldMilliseconds, 1) + 1, 3600000), 0);
+        }
     };
 
     deferredCb = [&]{
@@ -728,6 +748,13 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
     deferredTimer = new uS::Timer(hub.getLoop());
     deferredTimer->setData(&deferredCb);
 
+    floodTimerCb = [&]{
+        floodTimerArmed = false;
+        hubTrigger->send();
+    };
+    floodTimer = new uS::Timer(hub.getLoop());
+    floodTimer->setData(&floodTimerCb);
+
     hubTrigger = new uS::Async(hub.getLoop());
     hubTrigger->setData(&asyncCb);
 
@@ -750,4 +777,6 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
 
     deferredTimer->stop();
     deferredTimer->close();
+    floodTimer->stop();
+    floodTimer->close();
 }

@@ -17,7 +17,7 @@ rm -rf "$out/db" "$out"/*.jsonl; mkdir -p "$out/db"
 
 sed -e 's#^db = .*#db = "/out/db/"#' -e 's#bind = .*#bind = "0.0.0.0"#' \
     -e "s#floodSharedDeflate = .*#floodSharedDeflate = ${COMPAT_FLOOD:-true}#" -e "s#slidingWindow = .*#slidingWindow = ${COMPAT_SLIDING:-true}#" \
-    -e 's#floodEnterBacklog = .*#floodEnterBacklog = 200#' \
+    -e 's#floodEnterBacklog = .*#floodEnterBacklog = 200#' -e 's#floodEnterLoadPercent = .*#floodEnterLoadPercent = 0#' \
     -e 's#floodHoldMilliseconds = .*#floodHoldMilliseconds = 100#' \
     "$src/strfry.conf" > "$out/strfry.conf"
 docker rm -f "$relay" >/dev/null 2>&1 || true

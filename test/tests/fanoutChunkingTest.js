@@ -176,7 +176,7 @@ relay {
   fanoutTimesliceMicroseconds = 1
   compression {
     enabled = true, slidingWindow = ${sliding}
-    floodSharedDeflate = ${floodShared}, floodEnterBacklog = 20, floodHoldMilliseconds = 20
+    floodSharedDeflate = ${floodShared}, floodEnterBacklog = 20, floodEnterLoadPercent = 0, floodHoldMilliseconds = 20
   }
 }
 `,

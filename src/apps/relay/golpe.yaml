@@ -136,6 +136,9 @@ config:
   - name: relay__compression__floodEnterBacklog
     desc: "floodSharedDeflate: start when this many new-event deliveries wait for the websocket thread (0 = never)"
     default: 10000
+  - name: relay__compression__floodEnterLoadPercent
+    desc: "floodSharedDeflate: and only when the deliveries queued since the last check would take at least this share of floodHoldMilliseconds of the websocket thread with each connection's own compressor (0 = backlog alone)"
+    default: 100
   - name: relay__compression__floodExitLoadPercent
     desc: "floodSharedDeflate: stop when delivering the new events of the last floodHoldMilliseconds with each connection's own compressor is estimated to take less than this share of the websocket thread"
     default: 50
