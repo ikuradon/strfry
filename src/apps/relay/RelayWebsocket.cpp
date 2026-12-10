@@ -135,6 +135,10 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
     // much of the websocket thread the deliveries queued in that time would need with
     // each connection's own compressor (count x measured cost of such a delivery), and
     // stops below floodExitLoadPercent once the backlog is under floodEnterBacklog.
+    // The estimate errs towards staying on: the measured cost includes the send
+    // itself (which the shared path pays too), every queued delivery is counted
+    // (also those to connections without a sliding window), and the cost is not
+    // measured again while it is on.
     struct {
         bool on = false;
         uint64_t windowStartUs = 0;
@@ -648,12 +652,13 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
             }
 
             const uint64_t elapsedUs = nowUs - flood.windowStartUs;
-            if (elapsedUs < cfg().relay__compression__floodHoldMilliseconds * 1000) return;
+            if (elapsedUs < std::max<uint64_t>(cfg().relay__compression__floodHoldMilliseconds, 1) * 1000) return;
 
             if (flood.ownN >= 100) flood.ownCostUs = (double)flood.ownUs / flood.ownN;
             double loadPercent = 100.0 * flood.arrivals * flood.ownCostUs / elapsedUs;
 
-            if (flood.on && loadPercent < cfg().relay__compression__floodExitLoadPercent && pendingFanoutRecipients < enter) {
+            // floodEnterBacklog = 0 means never start; if it is set to 0 while on, stop on load alone
+            if (flood.on && loadPercent < cfg().relay__compression__floodExitLoadPercent && (enter == 0 || pendingFanoutRecipients < enter)) {
                 setFlood(false, "load");
             }
 
