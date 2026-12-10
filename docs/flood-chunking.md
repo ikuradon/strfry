@@ -174,6 +174,64 @@ cheaper: at 2,600/s the 40 subscribers keep up (lag under 6 s, everything
 delivered when the flood ends), and at 10,000/s the backlog is less than half
 as long.
 
+### Final head, re-measured
+
+The head with the review fixes, built the same way, one run each, 40
+subscribers kept connected until delivery ends. "Before" is the base branch.
+
+| offer | build | window | max probe | stall episodes | OK p50 | lag p50 / p99 | CPU ws / writer / all | RSS at end |
+|---|---|---|---:|---:|---:|---|---|---:|
+| 2,600/s | before | sliding | 124 s | 2 | 76 s | 65 / 114 s | 175 / 40 / 274 s | 529 MB |
+| 2,600/s | after | sliding | **20 ms** | **0** | **0.05 s** | 66 / 114 s | 174 / 27 / 273 s | 365 MB |
+| 2,600/s | after | none | 23 ms | 0 | 0.07 s | **1.9 / 5.8 s** | **52** / 29 / 153 s | 140 MB |
+| 10,000/s | before | sliding | 147 s | 1 | 88 s | 118 / 232 s | 260 / 76 / 458 s | 725 MB |
+| 10,000/s | after | sliding | **92 ms** | **0** | 48 s | 181 / 323 s | 353 / 96 / 698 s | 1.9 GB |
+
+At 10,000/s the fixed relay takes in about 3.5 times as many events
+(1,833 accepted/s against 526) and so has more to deliver. With a sliding window
+that backlog waits in memory for the websocket thread, which is why the end RSS
+is higher there (see the limits below).
+
+### Bandwidth: sliding window on and off
+
+Bytes each subscriber received on the wire (WebSocket frames after
+permessage-deflate, as counted on the client's socket), with `slidingWindow`
+`true` and `false` on the same build.
+
+**Ordinary traffic.** 2,000 stored events from 300 authors, then 120 s of new
+events at 10/s: kind 1 (short Japanese notes) 60 %, kind 7 25 %, kind 6 10 %
+(with the reposted event as content), kind 0 5 %. 200 subscribers, each with
+three REQs: a timeline (kinds 1, 6, 7, limit 100), a home feed (20 authors,
+limit 50) and profiles (kind 0 of 5 authors). No write policy plugin.
+
+| per subscriber | text | sliding | none | none / sliding |
+|---|---:|---:|---:|---:|
+| initial REQs (stored events) | 75.6 kB | 33.1 kB | 54.3 kB | 1.64 |
+| 120 s of new events (1,539 deliveries) | 751.7 kB | 278.3 kB | 540.8 kB | **1.94** |
+| new events, per hour | 22.5 MB | 8.3 MB | 16.2 MB | 1.94 |
+
+| server | sliding | none |
+|---|---:|---:|
+| RSS for 200 connections | 43.5 MB (**217 kB each**) | 1.8 MB (**9 kB each**) |
+| CPU, websocket thread / all | 21.9 / 31.0 s | 9.1 / 18.6 s |
+| delivery lag p50 / p99 / max | 112 / 146 / 166 ms | 112 / 136 / 148 ms |
+
+The lag is the ReqMonitor's 100 ms batching in both cases. Short events
+compressed on their own gain little; a sliding window lets each event refer to
+the ones before it on that connection, which roughly halves the bytes.
+
+**2,600/s ephemeral flood** (the runs above, 40 subscribers):
+
+| per subscriber | text | sliding | none | none / sliding |
+|---|---:|---:|---:|---:|
+| whole flood | 32.7 MB | 16.2 MB | 23.7 MB | **1.46** |
+
+Summary: without a sliding window, ordinary traffic costs about twice the
+bytes per subscriber, and a flood about 1.5 times. In return each connection
+needs about 24 times less memory (the per-connection deflate state is gone), the
+websocket thread uses less than half the CPU for ordinary traffic, and under a
+flood subscribers get events within seconds instead of minutes.
+
 ## Operating notes
 
 * The defaults need no tuning. `maxBatchEvents` and `maxBatchMilliseconds` only
@@ -193,7 +251,10 @@ as long.
   one core. When new events × subscribers need more deflate than that, the
   backlog grows in memory (the queued events and their recipient lists) and
   subscribers receive events late; nothing is dropped and nothing bounds it.
-  What changes is that the rest of the relay keeps working meanwhile. A cap or
+  What changes is that the rest of the relay keeps working meanwhile, and
+  that it now accepts more events during a flood, so with a sliding window the
+  backlog can be larger than before (1.9 GB RSS at the end of a 60 s
+  10,000/s flood with 40 subscribers, against 0.7 GB before). A cap or
   a policy for very late deliveries would be a behaviour change and is not part
   of this.
 * **CLOSE during a backlog** stops queued deliveries for that subscription (see
