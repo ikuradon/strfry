@@ -38,6 +38,10 @@ Unit tests of the shared permessage-deflate payloads:
 
     node test/tests/jsonDepthTest.js
 
+## dict compress with an event larger than events.maxEventSize (left uncompressed, every event stays readable):
+
+    node test/tests/dictCompressTest.js
+
 ## Fuzz tests
 
 Note that these tests need a well populated DB. For best coverage, use the [wellordered 500k](https://wiki.wellorder.net/wiki/nostr-datasets/) data-set:

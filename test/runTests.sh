@@ -55,6 +55,12 @@ node "./test/tests/jsonDepthTest.js" \
   && pass "./test/tests/jsonDepthTest.js" \
   || fail "./test/tests/jsonDepthTest.js failed"
 
+info "running dict compress tests..."
+
+node "./test/tests/dictCompressTest.js" \
+  && pass "./test/tests/dictCompressTest.js" \
+  || fail "./test/tests/dictCompressTest.js failed"
+
 info "Seeding events..."
 
 perl "./test/utils/generate-seed-data.pl" -o - | ./strfry --config ./test/cfgs/test.conf import --no-verify

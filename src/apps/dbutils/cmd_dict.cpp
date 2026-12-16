@@ -153,8 +153,15 @@ void cmd_dict(const std::vector<std::string> &subArgs) {
         uint64_t compressedSizes = 0;
         uint64_t pendingFlush = 0;
         uint64_t processed = 0;
+        uint64_t tooLarge = 0;
+        uint64_t incompressible = 0;
+        uint64_t unreadable = 0;
 
-        std::string compressedData(500'000, '\0');
+        // Readers decompress into a buffer of events.maxEventSize bytes (decodeEventPayload),
+        // so an event larger than that is only readable if it is stored uncompressed.
+        const uint64_t maxEventSize = cfg().events__maxEventSize;
+
+        std::string compressedData;
 
         for (auto levId : levIds) {
             std::string_view orig;
@@ -162,24 +169,39 @@ void cmd_dict(const std::vector<std::string> &subArgs) {
             try {
                 orig = getEventJson(txn, decomp, levId);
             } catch (std::exception &e) {
+                unreadable++;
                 continue;
             }
 
-            auto ret = ZSTD_compress_usingCDict(cctx, compressedData.data(), compressedData.size(), orig.data(), orig.size(), cdict);
-            if (ZDICT_isError(ret)) throw herr("zstd compression failed: ", ZSTD_getErrorName(ret));
-
-            origSizes += orig.size();
-            compressedSizes += ret;
-
             std::string newVal;
 
-            if (ret + 4 < orig.size()) {
-                newVal += '\x01';
-                newVal += lmdb::to_sv<uint32_t>(dictId);
-                newVal += std::string_view(compressedData.data(), ret);
-            } else {
+            if (orig.size() > maxEventSize) {
+                tooLarge++;
+
+                origSizes += orig.size();
+                compressedSizes += orig.size();
+
                 newVal += '\x00';
                 newVal += orig;
+            } else {
+                compressedData.resize(ZSTD_compressBound(orig.size()));
+
+                auto ret = ZSTD_compress_usingCDict(cctx, compressedData.data(), compressedData.size(), orig.data(), orig.size(), cdict);
+                if (ZSTD_isError(ret)) throw herr("zstd compression failed: ", ZSTD_getErrorName(ret));
+
+                origSizes += orig.size();
+                compressedSizes += ret;
+
+                if (ret + 4 < orig.size()) {
+                    newVal += '\x01';
+                    newVal += lmdb::to_sv<uint32_t>(dictId);
+                    newVal += std::string_view(compressedData.data(), ret);
+                } else {
+                    incompressible++;
+
+                    newVal += '\x00';
+                    newVal += orig;
+                }
             }
 
             env.dbi_EventPayload.put(txn, lmdb::to_sv<uint64_t>(levId), newVal);
@@ -200,6 +222,9 @@ void cmd_dict(const std::vector<std::string> &subArgs) {
 
         LI << "Original event sizes: " << origSizes;
         LI << "New event sizes:      " << compressedSizes;
+        LI << "Left uncompressed, larger than events.maxEventSize (" << maxEventSize << "): " << tooLarge;
+        LI << "Left uncompressed, compression saved too little: " << incompressible;
+        if (unreadable) LW << "Skipped, could not be read: " << unreadable;
     } else if (args["decompress"].asBool()) {
         txn.abort();
         txn = env.txn_rw();
