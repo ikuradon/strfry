@@ -34,6 +34,10 @@ Unit tests of the shared permessage-deflate payloads:
 
     make test-shareddeflate
 
+## Client message nesting depth (messages nested deeper than the limit get a NOTICE):
+
+    node test/tests/jsonDepthTest.js
+
 ## Fuzz tests
 
 Note that these tests need a well populated DB. For best coverage, use the [wellordered 500k](https://wiki.wellorder.net/wiki/nostr-datasets/) data-set:

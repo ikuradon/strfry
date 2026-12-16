@@ -49,6 +49,12 @@ node "./test/tests/fanoutChunkingTest.js" \
   && pass "./test/tests/fanoutChunkingTest.js" \
   || fail "./test/tests/fanoutChunkingTest.js failed"
 
+info "running client message nesting depth tests..."
+
+node "./test/tests/jsonDepthTest.js" \
+  && pass "./test/tests/jsonDepthTest.js" \
+  || fail "./test/tests/jsonDepthTest.js failed"
+
 info "Seeding events..."
 
 perl "./test/utils/generate-seed-data.pl" -o - | ./strfry --config ./test/cfgs/test.conf import --no-verify

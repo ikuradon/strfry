@@ -1,6 +1,18 @@
+#include <tao/json/events/limit_nesting_depth.hpp>
+
 #include "RelayServer.h"
 #include "jsonParseUtils.h"
 #include "ReadRestrictor.h"
+
+
+// Nesting depth limit for client messages: deeper ones are refused with a
+// NOTICE (the parser throws, caught below). Valid Nostr messages are at most
+// 4 levels deep (["EVENT", {"tags": [[...]]}]), so 32 leaves a wide margin
+// (upstream proposes 256 in hoytech/strfry#281).
+static constexpr size_t MAX_CLIENT_JSON_DEPTH = 32;
+
+template <typename Consumer>
+using LimitClientJsonDepth = tao::json::events::limit_nesting_depth<Consumer, MAX_CLIENT_JSON_DEPTH>;
 
 
 void RelayServer::runIngester(ThreadPool<MsgIngester>::Thread &thr) {
@@ -17,7 +29,7 @@ void RelayServer::runIngester(ThreadPool<MsgIngester>::Thread &thr) {
             if (auto msg = std::get_if<MsgIngester::ClientMessage>(&newMsg.msg)) {
                 try {
                     if (msg->payload.starts_with('[')) {
-                        auto payload = tao::json::from_string(msg->payload);
+                        auto payload = tao::json::from_string<LimitClientJsonDepth>(msg->payload);
 
                         if (cfg().relay__logging__dumpInAll) LI << "[" << msg->connId << "] dumpInAll: " << msg->payload; 
 
