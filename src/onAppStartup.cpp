@@ -107,6 +107,12 @@ static void setRLimits() {
 lmdb::dbi negentropyDbi;
 
 void onAppStartup(lmdb::txn &txn, const std::string &cmd) {
+    // The environment is opened with MDB_CREATE, which has the same value as
+    // the environment flag MDB_NOMETASYNC, so meta pages were not synced at
+    // commit (hoytech/strfry#282). Clear it so that each commit is durable once
+    // it returns. This takes effect from the commit of this transaction on.
+    lmdb::env_set_flags(env.lmdb_env.handle(), MDB_NOMETASYNC, false);
+
     dbCheck(txn, cmd);
 
     setRLimits();

@@ -17,4 +17,8 @@ void cmd_info(const std::vector<std::string> &subArgs) {
     auto txn = env.txn_ro();
 
     std::cout << "DB version: " << getDBVersion(txn) << "\n";
+
+    unsigned int envFlags = 0;
+    lmdb::env_get_flags(env.lmdb_env.handle(), &envFlags);
+    std::cout << "LMDB meta page sync: " << ((envFlags & MDB_NOMETASYNC) ? "no" : "yes") << "\n";
 }

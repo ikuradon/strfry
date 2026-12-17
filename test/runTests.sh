@@ -79,6 +79,12 @@ node "./test/tests/pluginAuthedTest.js" \
   && pass "./test/tests/pluginAuthedTest.js" \
   || fail "./test/tests/pluginAuthedTest.js failed"
 
+info "running LMDB meta page sync tests..."
+
+node "./test/tests/metaSyncTest.js" \
+  && pass "./test/tests/metaSyncTest.js" \
+  || fail "./test/tests/metaSyncTest.js failed"
+
 info "Seeding events..."
 
 perl "./test/utils/generate-seed-data.pl" -o - | ./strfry --config ./test/cfgs/test.conf import --no-verify

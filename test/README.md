@@ -58,6 +58,10 @@ Unit tests of renderIP (an address of unexpected length renders as "unknown"):
 
     node test/tests/pluginAuthedTest.js
 
+## LMDB meta pages are synced at commit (`strfry info` reports it):
+
+    node test/tests/metaSyncTest.js
+
 ## Fuzz tests
 
 Note that these tests need a well populated DB. For best coverage, use the [wellordered 500k](https://wiki.wellorder.net/wiki/nostr-datasets/) data-set:
