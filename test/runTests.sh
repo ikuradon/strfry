@@ -73,6 +73,12 @@ node "./test/tests/relayLogIpTest.js" \
   && pass "./test/tests/relayLogIpTest.js" \
   || fail "./test/tests/relayLogIpTest.js failed"
 
+info "running write policy plugin authed key tests..."
+
+node "./test/tests/pluginAuthedTest.js" \
+  && pass "./test/tests/pluginAuthedTest.js" \
+  || fail "./test/tests/pluginAuthedTest.js failed"
+
 info "Seeding events..."
 
 perl "./test/utils/generate-seed-data.pl" -o - | ./strfry --config ./test/cfgs/test.conf import --no-verify

@@ -54,6 +54,10 @@ Unit tests of renderIP (an address of unexpected length renders as "unknown"):
 
     make test-renderip
 
+## The write policy plugin gets the authenticated key for every event on an AUTHed connection:
+
+    node test/tests/pluginAuthedTest.js
+
 ## Fuzz tests
 
 Note that these tests need a well populated DB. For best coverage, use the [wellordered 500k](https://wiki.wellorder.net/wiki/nostr-datasets/) data-set:
