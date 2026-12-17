@@ -61,6 +61,12 @@ node "./test/tests/dictCompressTest.js" \
   && pass "./test/tests/dictCompressTest.js" \
   || fail "./test/tests/dictCompressTest.js failed"
 
+info "running deletion of deletion tests..."
+
+node "./test/tests/deletionOfDeletionTest.js" \
+  && pass "./test/tests/deletionOfDeletionTest.js" \
+  || fail "./test/tests/deletionOfDeletionTest.js failed"
+
 info "Seeding events..."
 
 perl "./test/utils/generate-seed-data.pl" -o - | ./strfry --config ./test/cfgs/test.conf import --no-verify

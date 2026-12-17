@@ -271,7 +271,8 @@ void writeEvents(lmdb::txn &txn, NegentropyFilterCache &neFilterCache, std::vect
                 continue;
             }
 
-            if (env.lookup_Event__deletion(txn, std::string(packed.id()) + std::string(packed.pubkey()))) {
+            // NIP-09: a deletion request against a deletion request has no effect
+            if (packed.kind() != 5 && env.lookup_Event__deletion(txn, std::string(packed.id()) + std::string(packed.pubkey()))) {
                 ev.status = EventWriteStatus::Deleted;
                 continue;
             }
@@ -351,6 +352,8 @@ void writeEvents(lmdb::txn &txn, NegentropyFilterCache &neFilterCache, std::vect
                         auto otherEv = lookupEventById(txn, tagVal);
                         if (otherEv) {
                             auto otherPacked = PackedEventView(otherEv->buf);
+                            // NIP-09: a deletion request against a deletion request has no effect
+                            if (otherPacked.kind() == 5) return true;
                             bool canDelete = otherPacked.pubkey() == packed.pubkey();
 
                             // NIP-59: gift wraps (kind 1059/21059) are signed by a random one-time-use

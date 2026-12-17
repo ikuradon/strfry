@@ -307,7 +307,7 @@ doTest({
 });
 
 doTest({
-  desc: "Delete a deletion",
+  desc: "Deleting a deletion has no effect (NIP-09)",
   events: [
     {
       content: "hi",
@@ -332,7 +332,7 @@ doTest({
       created_at: 5000,
     },
   ],
-  verify: [3, 2],
+  verify: [1, 2],
 });
 
 // ---- A-TAG TESTS ----

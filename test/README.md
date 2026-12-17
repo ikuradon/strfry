@@ -42,6 +42,10 @@ Unit tests of the shared permessage-deflate payloads:
 
     node test/tests/dictCompressTest.js
 
+## A deletion request against a deletion request has no effect (NIP-09):
+
+    node test/tests/deletionOfDeletionTest.js
+
 ## Fuzz tests
 
 Note that these tests need a well populated DB. For best coverage, use the [wellordered 500k](https://wiki.wellorder.net/wiki/nostr-datasets/) data-set:
