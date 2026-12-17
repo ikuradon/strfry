@@ -57,3 +57,10 @@ test-readpolicy: build/readpolicy_tests
 
 build/readpolicy_tests: test/tests/ReadPolicyTests.cpp src/ReadPolicy.h build/golpe.h
 	$(CXX) $(CXXFLAGS) $(INCS) $< -o $@
+
+.PHONY: test-renderip
+test-renderip: build/renderip_tests
+	build/renderip_tests
+
+build/renderip_tests: test/tests/RenderIPTests.cpp src/ipAddr.cpp
+	$(CXX) $(CXXFLAGS) $^ -o $@

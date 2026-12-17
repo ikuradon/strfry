@@ -368,6 +368,7 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
         }
 
         auto peerAddr = ws->getAddressBytes(); // empty if the lookup failed
+        if (peerAddr.empty()) LW << "[" << connId << "] Couldn't get the peer address";
         c->peer = PeerAddr(peerAddr);
         if (c->ipAddr.size() == 0) c->ipAddr = peerAddr;
 

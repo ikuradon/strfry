@@ -67,6 +67,12 @@ node "./test/tests/deletionOfDeletionTest.js" \
   && pass "./test/tests/deletionOfDeletionTest.js" \
   || fail "./test/tests/deletionOfDeletionTest.js failed"
 
+info "running relay log [connId IP] tests..."
+
+node "./test/tests/relayLogIpTest.js" \
+  && pass "./test/tests/relayLogIpTest.js" \
+  || fail "./test/tests/relayLogIpTest.js failed"
+
 info "Seeding events..."
 
 perl "./test/utils/generate-seed-data.pl" -o - | ./strfry --config ./test/cfgs/test.conf import --no-verify

@@ -22,31 +22,6 @@ Bytes32 sha256(std::string_view inp) {
     return Bytes32(std::string_view(reinterpret_cast<const char*>(hash), SHA256_DIGEST_LENGTH));
 }
 
-std::string renderIP(std::string_view ipBytes) {
-    char buf[128];
-
-    if (ipBytes.size() == 4) {
-        inet_ntop(AF_INET, ipBytes.data(), buf, sizeof(buf));
-    } else if (ipBytes.size() == 16) {
-        inet_ntop(AF_INET6, ipBytes.data(), buf, sizeof(buf));
-    } else {
-        throw herr("invalid size of ipBytes, unable to render IP");
-    }
-
-    return std::string(buf);
-}
-
-std::string parseIP(const std::string &ip) {
-    int af = ip.find(':') != std::string::npos ? AF_INET6 : AF_INET;
-    unsigned char buf[16];
-
-    int ret = inet_pton(af, ip.c_str(), &buf[0]);
-    if (ret == 0) return "";
-
-    return std::string((const char*)&buf[0], af == AF_INET6 ? 16 : 4);
-}
-
-
 std::string renderSize(uint64_t si) {
     if (si < 1024) return std::to_string(si) + "b";
 

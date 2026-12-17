@@ -71,6 +71,8 @@ struct PluginEventSifter {
             return PluginEventSifterResult::Accept;
         }
 
+        if (noSourceAddress(sourceType, sourceInfo, okMsg)) return PluginEventSifterResult::Reject;
+
         return runRequest(pluginCmd, okMsg, [&]{
             return pluginRequestFromValue(evJson, ::time(nullptr), eventSourceTypeToStr(sourceType), renderSourceInfo(sourceType, sourceInfo), authed.isNull() ? "" : to_hex(authed.sv()));
         }, [&]{
@@ -86,6 +88,8 @@ struct PluginEventSifter {
             return PluginEventSifterResult::Accept;
         }
 
+        if (noSourceAddress(sourceType, sourceInfo, okMsg)) return PluginEventSifterResult::Reject;
+
         return runRequest(pluginCmd, okMsg, [&]{
             return pluginRequestFromJsonStr(evJsonStr, ::time(nullptr), eventSourceTypeToStr(sourceType), renderSourceInfo(sourceType, sourceInfo), authed.isNull() ? "" : to_hex(authed.sv()));
         }, [&]{
@@ -96,6 +100,17 @@ struct PluginEventSifter {
   private:
     static std::string renderSourceInfo(EventSourceType sourceType, std::string_view sourceInfo) {
         return sourceType == EventSourceType::IP4 || sourceType == EventSourceType::IP6 ? renderIP(sourceInfo) : std::string(sourceInfo);
+    }
+
+    // An event from a connection whose address could not be read is refused,
+    // as before, rather than given to the plugin with an address of "unknown".
+    // The plugin keeps running.
+    static bool noSourceAddress(EventSourceType sourceType, std::string_view sourceInfo, std::string &okMsg) {
+        if (sourceType != EventSourceType::IP4 && sourceType != EventSourceType::IP6) return false;
+        if (sourceInfo.size() == 4 || sourceInfo.size() == 16) return false;
+        LW << "No source address, event refused without asking the write policy plugin";
+        okMsg = "error: internal error";
+        return true;
     }
 
     // buildRequest() and expectedId() run inside the error handling, as before

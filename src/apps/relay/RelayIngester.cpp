@@ -47,7 +47,7 @@ void RelayServer::runIngester(ThreadPool<MsgIngester>::Thread &thr) {
                             } catch (std::exception &e) {
                                 sendOKResponse(msg->connId, arr[1].is_object() && arr[1].at("id").is_string() ? arr[1].at("id").get_string() : "?",
                                                false, std::string("invalid: ") + e.what());
-                                if (cfg().relay__logging__invalidEvents) LI << "Rejected invalid event: " << e.what();
+                                if (cfg().relay__logging__invalidEvents) LI << "[" << msg->connId << " " << renderIP(msg->ipAddr) << "] Rejected invalid event: " << e.what();
                             }
                         } else if (cmd == "AUTH") {
                             PROM_INC_CLIENT_MSG(cmd);
@@ -136,7 +136,7 @@ void RelayServer::ingesterProcessEvent(lmdb::txn &txn, RelayServerCtx &rsctx, ui
         if (packed.kind() == 6 || packed.kind() == 16) {
             if (origJson.at("content").get_string().find("[\"-\"]") != std::string::npos) {
                 auto idHex = to_hex(packed.id());
-                LI << "Repost embedded a protected event, blocking: " << idHex;
+                LI << "[" << connId << " " << renderIP(ipAddr) << "] Repost embedded a protected event, blocking: " << idHex;
                 sendOKResponse(connId, idHex, false, "blocked: reposts can't embed protected events");
                 return;
             }
@@ -159,14 +159,14 @@ void RelayServer::ingesterProcessEvent(lmdb::txn &txn, RelayServerCtx &rsctx, ui
             auto idHex = to_hex(packed.id());
 
             if (!cfg().relay__auth__enabled) {
-                LI << "[" << connId << "] Protected event and auth disabled, rejecting: " << idHex;
+                LI << "[" << connId << " " << renderIP(ipAddr) << "] Protected event and auth disabled, rejecting: " << idHex;
                 sendOKResponse(connId, idHex, false, "blocked: event marked as protected");
                 return;
             }
 
             if (cfg().relay__auth__serviceUrl.empty()) {
                 // If we don't have a serviceUrl, just fail
-                LI << "[" << connId << "] Protected event and no serviceUrl configured, rejecting: " << idHex;
+                LI << "[" << connId << " " << renderIP(ipAddr) << "] Protected event and no serviceUrl configured, rejecting: " << idHex;
                 sendOKResponse(connId, idHex, false, "blocked: event marked as protected");
                 return;
             }
@@ -179,7 +179,7 @@ void RelayServer::ingesterProcessEvent(lmdb::txn &txn, RelayServerCtx &rsctx, ui
                 
                 rsctx.connIdToAuthSession.emplace(connId, challenge);
 
-                LI << "[" << connId << "] Protected event, requesting AUTH: " << idHex;
+                LI << "[" << connId << " " << renderIP(ipAddr) << "] Protected event, requesting AUTH: " << idHex;
                 sendAuthChallenge(connId, challenge);
                 sendOKResponse(connId, idHex, false, "auth-required: event marked as protected");
                 return;
@@ -189,7 +189,7 @@ void RelayServer::ingesterProcessEvent(lmdb::txn &txn, RelayServerCtx &rsctx, ui
 
             if (!as.isAuthed()) {
                 // not authenticated
-                LI << "[" << connId << "] Protected event, AUTH already requested: " << idHex;
+                LI << "[" << connId << " " << renderIP(ipAddr) << "] Protected event, AUTH already requested: " << idHex;
                 sendOKResponse(connId, idHex, false, "auth-required: event marked as protected");
                 return;
             } else if (as.authed != packed.pubkey()) {
@@ -207,7 +207,7 @@ void RelayServer::ingesterProcessEvent(lmdb::txn &txn, RelayServerCtx &rsctx, ui
         auto existing = lookupEventById(txn, packed.id());
         if (existing) {
             auto hexId = to_hex(packed.id());
-            LI << "[" << connId << "] Duplicate event, skipping: " << hexId;
+            LI << "[" << connId << " " << renderIP(ipAddr) << "] Duplicate event, skipping: " << hexId;
             sendOKResponse(connId, hexId, true, "duplicate: have this event");
             return;
         }

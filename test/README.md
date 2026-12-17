@@ -46,6 +46,14 @@ Unit tests of the shared permessage-deflate payloads:
 
     node test/tests/deletionOfDeletionTest.js
 
+## Relay log lines name the connection and its address ([connId IP]):
+
+    node test/tests/relayLogIpTest.js
+
+Unit tests of renderIP (an address of unexpected length renders as "unknown"):
+
+    make test-renderip
+
 ## Fuzz tests
 
 Note that these tests need a well populated DB. For best coverage, use the [wellordered 500k](https://wiki.wellorder.net/wiki/nostr-datasets/) data-set:
